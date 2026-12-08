@@ -3258,7 +3258,7 @@ def _edit_box(mask, W: int, H: int) -> tuple[int, int, int, int]:
 
 async def _edit_once(c: httpx.AsyncClient, base, mask, text: str, ref_names: list[str], seed: int, steps: int,
                      strength: float, before=None, redraw=None, no_context: bool = False, guide=None,
-                     guide_strength: float = 1.0):
+                     guide_strength: float = 1.0, exact: bool = False):
     """Repaint one marked area of base (PIL RGB); returns the new full image and the area's box. The mask's grey
     levels say how much each pixel may change (differential diffusion). redraw: areas (uint8 mask) that are
     blurred in the image-1 reference, because the model copies a sharp reference pixel for pixel (a rough
@@ -3280,6 +3280,9 @@ async def _edit_once(c: httpx.AsyncClient, base, mask, text: str, ref_names: lis
     else:                       # a plain mark: let the model paint a little past it, for a clean edge
         sample_m = cv2.GaussianBlur(cv2.dilate(m, k, iterations=2), (0, 0), d / 2)
     comp_m = cv2.GaussianBlur(cv2.dilate((m > 0).astype(np.uint8) * 255, k), (0, 0), d / 2)  # pasted back
+    if exact:   # an attention mask already has its margins: sample and paste back inside it, 1-2 px soft edge
+        sample_m = cv2.GaussianBlur(m, (0, 0), 1.5)
+        comp_m = cv2.GaussianBlur(((m > 0) * 255).astype(np.uint8), (0, 0), 1.0)
 
     def png(img) -> bytes:
         buf = io.BytesIO()
@@ -3550,7 +3553,7 @@ async def edit_image(instruction: str = "", image: str = "latest", marks: list[i
                     else:
                         img, box = await _edit_once(c, img, m, mark_text(), ref_names, s, steps, strength,
                                                     no_context=fresh, guide=guide_img,
-                                                    guide_strength=guide_strength)
+                                                    guide_strength=guide_strength, exact=bool(mask.strip()))
                     boxes.append(box)
                 buf = io.BytesIO()
                 img.save(buf, "PNG")
@@ -3822,14 +3825,16 @@ async def simulate_pose(pose: dict | str = "stand", scene: str = "", place: dict
 @tool
 async def attention_mask(simulation: str = "", parts: list[str] | None = None, old: str = "",
                          old_parts: list[str] | None = None, extra: list[list] | None = None, grow: int = 0,
-                         connect: int = 0, preview_size: int = 900) -> list:
+                         connect: int = 0, exclude: list[str] | None = None, preview_size: int = 900) -> list:
     """ATTENTION MASK: every region a simulated change affects, worked out from the mannequin, so the redraw
     covers all of it (and nothing is blurred or pre-filled): the chosen parts of the simulation, the bits of the
     neighbouring parts that connect to them (wrists for hands, hips for legs...), the old pose's area when `old`
     names a simulation fitted on the character as it is now, and `extra` boxes [x0, y0, x1, y1] or polygons
     [[x, y], ...] in scene pixels (e.g. something that must be removed). parts: as simulate_pose's show (default:
     the whole mannequin). grow: margin in px (default ~1.2% of the picture's diagonal). connect: how far into
-    neighbouring parts (default ~3%). Saves the mask with the simulation (draw_simulation uses it) and returns a
+    neighbouring parts (default ~3%). exclude: parts kept OUT of the mask even where the others reach them (e.g.
+    ["hands"] when only the blade they hold is redrawn and the user approved the hands); `extra` areas are
+    always redrawn, even over excluded parts. Saves the mask with the simulation (draw_simulation uses it) and returns a
     preview (red = redrawn) to show the user."""
     import cv2
     import numpy as np
@@ -3861,17 +3866,20 @@ async def attention_mask(simulation: str = "", parts: list[str] | None = None, o
         if osim["size"] != sim["size"]:
             raise ValueError("the old simulation is on a picture of another size")
         m |= part_mask(osim, old_parts or parts)
+    m8 = cv2.dilate(m.astype(np.uint8), ell(grow))
+    m8 = cv2.morphologyEx(m8, cv2.MORPH_CLOSE, ell(max(3, grow)))
+    if exclude:
+        keep_out = cv2.dilate(part_mask(sim, exclude).astype(np.uint8), ell(3)).astype(bool)
+        m8[keep_out] = 0
+    ex = np.zeros(m.shape, np.uint8)   # areas named explicitly are always redrawn, even over excluded parts
     for shape in extra or []:
         if len(shape) == 4 and all(isinstance(v, (int, float)) for v in shape):
             x0, y0, x1, y1 = (int(v) for v in shape)
-            m[max(0, y0):y1, max(0, x0):x1] = True
+            ex[max(0, y0):y1, max(0, x0):x1] = 1
         else:
-            poly = np.array(shape, np.int32).reshape(-1, 2)
-            tmp = np.zeros(m.shape, np.uint8)
-            cv2.fillPoly(tmp, [poly], 1)
-            m |= tmp.astype(bool)
-    m8 = cv2.dilate(m.astype(np.uint8), ell(grow))
-    m8 = cv2.morphologyEx(m8, cv2.MORPH_CLOSE, ell(max(3, grow)))
+            cv2.fillPoly(ex, [np.array(shape, np.int32).reshape(-1, 2)], 1)
+    if ex.any():
+        m8 = np.maximum(m8, cv2.dilate(ex, ell(max(2, grow // 3))))
     path = SIMS / f"{sid}-mask.png"
     PILImage.fromarray(m8 * 255).save(path)
     sim["mask"] = str(path)
@@ -3889,6 +3897,7 @@ async def attention_mask(simulation: str = "", parts: list[str] | None = None, o
     prev = PILImage.fromarray(sc_.clip(0, 255).astype(np.uint8))
     area = 100 * mk.mean()
     return [f"Attention mask of '{sid}': parts {', '.join(_expand_parts(parts) if parts else ['all'])}"
+            f"{' minus ' + ', '.join(_expand_parts(exclude)) if exclude else ''}"
             f"{' + old pose ' + old if old else ''}{' + ' + str(len(extra)) + ' extra area(s)' if extra else ''}, "
             f"{area:.1f}% of the picture (grow {grow} px, connect {connect} px). Red = redrawn from scratch "
             "following the mannequin; everything else stays exactly as it is. Show it to the user with the "
