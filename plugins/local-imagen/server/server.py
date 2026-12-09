@@ -476,7 +476,11 @@ def _stop_sync(restore_ollama: bool, force: bool) -> str:
             if restored:
                 msg += " Reloaded Ollama: " + ", ".join(restored)
         _save(BACKEND, b)
-        return msg
+    if restore_ollama:
+        again = _llama_restore_sync()
+        if again:
+            msg += " Restarted " + ", ".join(again) + "."
+    return msg
 
 
 # ---------------------------------------------------------------- images
@@ -897,6 +901,9 @@ async def _backend_ready(free_gpu: bool = True) -> str:
         unloaded = await asyncio.to_thread(_ollama_unload_sync)
         if unloaded:
             notes.append("unloaded Ollama models from the GPU (stop_backend reloads them): " + ", ".join(unloaded))
+        paused = await asyncio.to_thread(_llama_pause_sync)
+        if paused:
+            notes.append("paused " + ", ".join(paused) + " to free the GPU (stop_backend restarts it)")
     return "; ".join(notes)
 
 
@@ -1178,7 +1185,17 @@ mcp = MCPServer(
         "set_project_info(default_style=...) applies a style entry to every image. "
         "Approved images are filed in the project's outputs; approve_image(reference_for=[...]) or "
         "guide_add_reference(<image path>) turns them into references.\n\n"
-        "CANDIDATE WORKFLOW. Every generate_image call renders N candidates (default 3, set_candidate_count) and "
+        "MODE: ASK WITH THE PROJECT. At the first new-image request of a conversation, ask (together with the "
+        "project question, one question card) which mode to use, unless the user already said: 'Local' = "
+        "make_image runs the whole loop on local llama.cpp models (prompt, mannequin pose, judging) and returns "
+        "only the picked path, so it costs almost no Claude tokens; 'Claude as judge' = the image-picker subagent "
+        "flow below (better judging, many more tokens). Keep the answer for the conversation until the user "
+        "changes it. In Local mode call make_image(request, project, entries) yourself from the main conversation "
+        "(no subagent) and show the result with SendUserFile(<picked path>) without opening the image yourself; "
+        "the note it returns is enough for your one-line caption. If make_image says LOCAL_LLM_NOT_CONFIGURED or "
+        "fails, tell the user in one line and offer the Claude-judged flow. Edits from marks and the pose "
+        "simulator always use the Claude-judged tools.\n\n"
+        "CANDIDATE WORKFLOW (Claude as judge). Every generate_image call renders N candidates (default 3, set_candidate_count) and "
         "the best one is chosen with pick_candidate. Candidate images must never reach the user's chat: in the "
         "main conversation, do NOT call generate_image yourself. Delegate each request to the 'image-picker' "
         "subagent (local-imagen:image-picker when installed as a plugin) and give it: the project name (or "
@@ -3938,6 +3955,484 @@ async def draw_simulation(simulation: str = "", instruction: str = "", entries: 
     return await edit_image(instruction=instruction, image="", source=sim["scene"], mask=str(mpath),
                             entries=entries, project=project, strength=1.0, candidates=candidates, seed=seed,
                             guide=str(gpath), guide_strength=guide_strength, preview_size=preview_size)
+
+
+# ---------------------------------------------------------------- local pipeline: make_image (llama.cpp planner + judge)
+# make_image runs a whole request on local models: a llama.cpp model (with a vision projector) writes the prompt and
+# picks the pose, ComfyUI renders, and the same model judges the candidates. Only a few lines of text go back to
+# Claude. The 8 GB GPU can't hold FLUX and the LLM together, so the phases take turns: LLM -> ComfyUI -> LLM.
+LLM_ALIAS = "local-imagen-judge"   # marks the llama-servers this plugin starts (never restored as "paused")
+# gpu_layers 0 (default): the LLM runs on the CPU next to ComfyUI, so FLUX stays loaded on the GPU and nothing is
+# swapped (measured on an RTX 4060 laptop: judging 3 candidates ~40 s on the CPU vs ~13 s on the GPU, but every GPU
+# swap makes ComfyUI reload FLUX, which costs far more). gpu_layers > 0: the LLM and ComfyUI take turns on the GPU.
+LLM_CFG = {"server": "", "model": "", "mmproj": "", "host": "127.0.0.1", "port": 8093, "ctx": 8192,
+           "gpu_layers": 0, "threads": 8, "extra_args": ["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"], "url": "",
+           **(CFG.get("llm") or {})}
+LLM_CPU = int(LLM_CFG.get("gpu_layers") or 0) == 0
+LOCAL_ROUNDS = int(setting("local_rounds", "LOCAL_IMAGEN_ROUNDS", 2))
+LLM_OWN: dict = {"proc": None}
+DETACHED = 0x00000008 | 0x00000200 | 0x08000000 if sys.platform == "win32" else 0
+
+
+def _llama_procs() -> list[dict]:
+    """Running llama-server processes: pid, command line, working dir, port, and whether this plugin started it."""
+    out = []
+    for p in psutil.process_iter(["name", "cmdline", "cwd", "create_time"]):
+        try:
+            name = (p.info["name"] or "").lower()
+            if not name.startswith("llama-server"):
+                continue
+            cmd = p.info["cmdline"] or []
+            port = 8080
+            for flag in ("--port",):
+                if flag in cmd and cmd.index(flag) + 1 < len(cmd):
+                    port = int(cmd[cmd.index(flag) + 1])
+            host = cmd[cmd.index("--host") + 1] if "--host" in cmd and cmd.index("--host") + 1 < len(cmd) else "127.0.0.1"
+            out.append({"pid": p.pid, "cmd": cmd, "cwd": p.info["cwd"], "port": port,
+                        "url": f"http://{'127.0.0.1' if host in ('0.0.0.0', '') else host}:{port}",
+                        "ours": LLM_ALIAS in cmd, "created": p.info["create_time"]})
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+            continue
+    return out
+
+
+def _kill(pid: int):
+    try:
+        p = psutil.Process(pid)
+        for c in p.children(recursive=True):
+            c.kill()
+        p.terminate()
+        try:
+            p.wait(10)
+        except psutil.TimeoutExpired:
+            p.kill()
+    except psutil.NoSuchProcess:
+        pass
+
+
+def _on_gpu(cmd: list[str]) -> bool:
+    """False for a llama-server that keeps everything on the CPU (-ngl 0 and --no-mmproj-offload)."""
+    for flag in ("-ngl", "--gpu-layers", "--n-gpu-layers"):
+        if flag in cmd and cmd.index(flag) + 1 < len(cmd) and cmd[cmd.index(flag) + 1] == "0":
+            return "--no-mmproj-offload" not in cmd and "--mmproj" in cmd
+    return True
+
+
+def _llama_pause_sync() -> list[str]:
+    """Stop every llama-server holding the GPU before ComfyUI renders. Servers this plugin started are just stopped;
+    other ones (e.g. a local assistant) are remembered with their command line and restarted later
+    (_llama_restore_sync, also run by stop_backend)."""
+    paused = []
+    procs = _llama_procs()
+    if not procs:
+        return paused
+    with _lock("backend", 600):
+        b = _backend_load()
+        b.setdefault("paused_llama", [])
+        for p in procs:
+            if not _on_gpu(p["cmd"]):
+                continue  # CPU-only: doesn't compete with ComfyUI
+            if not p["ours"] and p["port"] not in [x["port"] for x in b["paused_llama"]]:
+                b["paused_llama"].append({"cmd": p["cmd"], "cwd": p["cwd"], "port": p["port"], "url": p["url"]})
+                paused.append(f"llama-server on port {p['port']}")
+            _kill(p["pid"])
+        _save(BACKEND, b)
+    if LLM_OWN.get("proc") and LLM_OWN["proc"].poll() is not None:
+        LLM_OWN["proc"] = None
+    return paused
+
+
+def _http_ok(url: str, path: str = "/health") -> bool:
+    try:
+        return httpx.get(url + path, timeout=3).status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+def _llama_restore_sync(wait: float = 0) -> list[str]:
+    """Restart the llama-servers paused by _llama_pause_sync (same command line, detached, so they outlive us)."""
+    with _lock("backend", 600):
+        b = _backend_load()
+        todo = b.get("paused_llama") or []
+        b["paused_llama"] = []
+        _save(BACKEND, b)
+    restored = []
+    for s in todo:
+        if _http_ok(s["url"]):
+            continue
+        try:
+            logf = HOME / "logs" / f"llama-server-{s['port']}.log"
+            logf.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(logf, "w", encoding="utf-8", errors="replace")
+            subprocess.Popen(s["cmd"], cwd=s.get("cwd") or None, stdout=fh, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, creationflags=DETACHED, close_fds=True)
+            restored.append(f"llama-server on port {s['port']}")
+        except OSError as e:
+            log("llama-server restore failed", s, e)
+    if wait and todo:
+        end = time.monotonic() + wait
+        while time.monotonic() < end and not all(_http_ok(s["url"]) for s in todo):
+            time.sleep(1)
+    return restored
+
+
+def _comfy_free_sync():
+    """Unload ComfyUI's models (the container keeps running) so the LLM gets the GPU."""
+    if _comfy_up_sync():
+        try:
+            httpx.post(f"{COMFY}/free", json={"unload_models": True, "free_memory": True}, timeout=60)
+            time.sleep(2)
+        except httpx.HTTPError:
+            pass
+
+
+def _llm_vision(url: str) -> bool:
+    try:
+        j = httpx.get(url + "/props", timeout=5).json()
+        return bool((j.get("modalities") or {}).get("vision"))
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
+async def _llm_acquire(notes: list) -> str:
+    """A llama-server with vision, ready to answer: a configured url, a running one, a paused one restarted, or our
+    own (started from the llm settings)."""
+    if LLM_CFG.get("url"):
+        url = str(LLM_CFG["url"]).rstrip("/")
+        if await asyncio.to_thread(_http_ok, url):
+            return url
+        raise RuntimeError(f"LOCAL_LLM_DOWN: the configured llm.url {url} isn't answering")
+    if not LLM_CPU:  # GPU mode: borrow a running (or paused) llama-server with vision
+        restored = await asyncio.to_thread(_llama_restore_sync, 240)
+        if restored:
+            notes.append("restarted " + ", ".join(restored))
+        for p in await asyncio.to_thread(_llama_procs):
+            if await asyncio.to_thread(_http_ok, p["url"]) and await asyncio.to_thread(_llm_vision, p["url"]):
+                return p["url"]
+    srv, model = LLM_CFG.get("server"), LLM_CFG.get("model")
+    if not srv or not model or not Path(srv).exists() or not Path(model).exists():
+        raise RuntimeError(
+            "LOCAL_LLM_NOT_CONFIGURED: make_image needs a llama.cpp vision model. Set \"llm\": {\"server\": "
+            "<llama-server path>, \"model\": <gguf>, \"mmproj\": <vision projector gguf>} in "
+            f"{CFG_FILE} (or start a llama-server with --mmproj). Until then use the Claude-judged flow "
+            "(image-picker).")
+    url = f"http://{LLM_CFG['host']}:{LLM_CFG['port']}"
+    if not await asyncio.to_thread(_http_ok, url):
+        args = [srv, "-m", model, "--alias", LLM_ALIAS, "--host", LLM_CFG["host"], "--port", str(LLM_CFG["port"]),
+                "-c", str(LLM_CFG["ctx"]), "-ngl", str(LLM_CFG["gpu_layers"]), "--jinja", "-np", "1", "--no-webui",
+                *[str(a) for a in LLM_CFG.get("extra_args") or []]]
+        if LLM_CPU:
+            args += ["-t", str(LLM_CFG.get("threads") or 8)]
+        if LLM_CFG.get("mmproj") and Path(LLM_CFG["mmproj"]).exists():
+            args += ["--mmproj", LLM_CFG["mmproj"]] + (["--no-mmproj-offload"] if LLM_CPU else [])
+        logf = HOME / "logs" / "llama-judge.log"
+        logf.parent.mkdir(parents=True, exist_ok=True)
+        LLM_OWN["proc"] = subprocess.Popen(args, stdout=open(logf, "w", encoding="utf-8", errors="replace"),
+                                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        for _ in range(240):
+            if await asyncio.to_thread(_http_ok, url):
+                break
+            if LLM_OWN["proc"].poll() is not None:
+                raise RuntimeError(f"llama-server exited while loading (see {logf})")
+            await asyncio.sleep(1)
+        else:
+            raise RuntimeError(f"llama-server didn't load within 4 minutes (see {logf})")
+    if not await asyncio.to_thread(_llm_vision, url):
+        notes.append("the local model has no vision projector: candidates were not judged by sight")
+    return url
+
+
+def _json_from(text: str) -> dict:
+    t = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t)
+    a, z = t.find("{"), t.rfind("}")
+    return json.loads(t[a:z + 1] if a >= 0 else t)
+
+
+async def _llm_json(url: str, system: str, content, schema: dict, max_tokens: int = 1500) -> dict:
+    body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
+            "response_format": {"type": "json_object", "schema": schema},
+            "chat_template_kwargs": {"enable_thinking": False},
+            "temperature": 0.4, "top_p": 0.9, "max_tokens": max_tokens}
+    last = None
+    async with httpx.AsyncClient(timeout=600) as c:
+        for _ in range(2):
+            r = await c.post(url + "/v1/chat/completions", json=body)
+            if r.status_code != 200:
+                raise RuntimeError(f"local LLM error {r.status_code}: {r.text[:400]}")
+            try:
+                return _json_from(r.json()["choices"][0]["message"].get("content") or "")
+            except (ValueError, KeyError, IndexError) as e:
+                last = e
+    raise RuntimeError(f"the local LLM didn't return valid JSON: {last}")
+
+
+def _short(text: str, limit: int = 200) -> str:
+    t = " ".join(str(text or "").split())
+    if len(t) <= limit:
+        return t
+    cut = t[:limit]
+    return (cut[:cut.rfind(". ") + 1] if ". " in cut else cut.rsplit(" ", 1)[0] + "...")
+
+
+def _data_url(path: Path, size: int = 512) -> str:
+    import base64
+    im = PILImage.open(path).convert("RGB")
+    im.thumbnail((size, size), PILImage.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=85)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+PLAN_SYSTEM = (
+    "You plan one image for a text-to-image model (FLUX.2 klein) inside a game's style guide. The server adds every "
+    "chosen guide entry's fixed description, its reference image and the art style by itself, so your prompt "
+    "describes ONLY the scene: action, pose, expression, composition, background, lighting. Keep every specific "
+    "thing the user asked for. Where the request leaves pose, expression or action open, choose ones that fit the "
+    "entry's concept, written as visible things ('mid-leap, arms loose, light smile'). Never copy concept text, "
+    "story names or symbolism into the prompt: the image model draws words literally. Never mention a mannequin. "
+    "Do NOT describe the characters' looks, outfit or colours (the server adds them): at most 60 words of scene. "
+    "Pick a pose preset for the main character (the closest one; 'none' when there is no character, several "
+    "characters, or a face close-up). Answer with JSON only."
+)
+JUDGE_SYSTEM = (
+    "You are a strict art director judging candidate images for one request. Compare every candidate on, in "
+    "order: 1) the checklist (every 'must show' present, no 'must NOT show'); 2) every specific element of the "
+    "request present and correct (count them); 3) consistency with the reference image(s): face, hair, outfit, "
+    "colours, art style; 4) anatomy: hands, fingers, faces, eyes, limbs; 5) artifacts: duplicated or fused objects, "
+    "broken or bent blades, cropped heads or feet; any signature, watermark, logo or lettering counts as an artifact and makes that candidate not acceptable; 6) appeal of pose and silhouette. List concrete "
+    "problems you can see before scoring. Score 0-10. 'acceptable' is true only when the best candidate has no "
+    "checklist failure and no obvious anatomy or artifact problem. 'note' is ONE short sentence (at most 25 words) "
+    "about the chosen candidate only: what is good and anything it still misses. Answer with JSON only."
+)
+
+
+def _planner_entry(e: dict) -> str:
+    """What the planner needs about an entry: who it is, not how it looks (the server adds the looks itself)."""
+    bits = [f"- {e['name']} ({e['kind']})"]
+    if e.get("concept"):
+        bits.append(f"concept: {e['concept']}")
+    if e.get("must_have"):
+        bits.append("always shows: " + "; ".join(e["must_have"]))
+    if e.get("never"):
+        bits.append("never: " + "; ".join(e["never"]))
+    return " | ".join(bits)
+
+
+def _heads_of(entries: list[dict]) -> float:
+    for e in entries:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:-|\s)?heads?\b", f"{e.get('description', '')} {e.get('notes', '')}", re.I)
+        if m and 2 <= float(m.group(1)) <= 9:
+            return float(m.group(1))
+    return 7.0
+
+
+def _plan_schema(presets: list[str], entry_names: list[str]) -> dict:
+    s = {"type": "object", "properties": {
+        "prompt": {"type": "string"},
+        "pose": {"type": "string", "enum": presets + ["none"]},
+        "facing": {"type": "string", "enum": ["left", "right"]},
+        "camera": {"type": "string", "enum": ["preset", "front", "three-quarter", "side", "low-heroic"]},
+        "sword": {"type": "boolean"}, "two_handed": {"type": "boolean"},
+    }, "required": ["prompt", "pose", "facing", "camera", "sword", "two_handed"]}
+    if entry_names:
+        s["properties"]["entries"] = {"type": "array", "items": {"type": "string", "enum": entry_names}}
+        s["required"].append("entries")
+    return s
+
+
+JUDGE_SCHEMA = {"type": "object", "properties": {
+    "candidates": {"type": "array", "items": {"type": "object", "properties": {
+        "number": {"type": "integer"}, "problems": {"type": "string"}, "score": {"type": "integer"}},
+        "required": ["number", "problems", "score"]}},
+    "best": {"type": "integer"}, "acceptable": {"type": "boolean"}, "note": {"type": "string"}},
+    "required": ["candidates", "best", "acceptable", "note"]}
+
+
+def _pose_args(plan: dict, presets: dict) -> dict:
+    name = plan["pose"]
+    spec: dict = {"preset": name}
+    has_sword = bool(presets.get(name, {}).get("props"))
+    if plan.get("sword") and not has_sword:
+        spec["props"] = [{"type": "sword", "hand": "right", "two_handed": bool(plan.get("two_handed"))}]
+    elif not plan.get("sword") and has_sword:
+        spec["props"] = []
+    args = {"pose": spec, "facing": plan.get("facing") or "right", "heads": float(plan.get("heads") or 7)}
+    cam = plan.get("camera") or "preset"
+    if cam in ("front", "three-quarter", "side"):
+        args["view"] = cam
+    elif cam == "low-heroic":
+        args.update(view="three-quarter", elevation=-15, distance=2.8)
+    return args
+
+
+async def _acquire_pipeline_lock(timeout: float = 3600) -> FileLock:
+    fl = FileLock(str(LOCKS / "local-pipeline.lock"), thread_local=False)
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            fl.acquire(timeout=0)
+            return fl
+        except Exception:  # noqa: BLE001  (filelock.Timeout)
+            if time.monotonic() > end:
+                raise TimeoutError("another make_image is still running")
+            await asyncio.sleep(2)
+
+
+@tool
+async def make_image(request: str, project: str = "", entries: list[str] | None = None, aspect: str = "portrait",
+                     seed: int = -1, candidates: int = 0, rounds: int = 0) -> str:
+    """LOCAL MODE: make one image end to end on local models and return only text (no images reach Claude).
+    A llama.cpp model writes the prompt and chooses the mannequin pose, ComfyUI renders the candidates, the same
+    model judges them by sight and the best one is picked (as pick_candidate does), so approve_image /
+    discard_image work as usual. Use it from the main conversation when the user chose the local mode; show the
+    result with SendUserFile(<picked path>) without opening the image yourself.
+
+    request: what to draw, in the user's words (scene, action, mood; the user's specifics are kept).
+    project: the project name, or 'scratch' for a one-off image (same rules as generate_image).
+    entries: guide entry names in the image (e.g. ["Aldric", "Frost Keep"]); empty = the local model chooses from
+             the guide. The project's default style is added automatically.
+    aspect: portrait, square, landscape, tall, wide. seed: -1 = random. candidates: 0 = the session default.
+    rounds: judge rounds before settling for the best so far (0 = default, 2): when no candidate is acceptable, the
+            prompt is rewritten from the judge's findings and new candidates are rendered.
+    Takes about 1-3 minutes per round (the LLM runs on the CPU by default, so FLUX stays on the GPU). Needs the
+    "llm" settings in
+    ~/.local-imagen/config.json, or a running llama-server with a vision projector.
+    """
+    t_all = time.monotonic()
+    _open_for_request(project)
+    if aspect not in ASPECTS:
+        raise ValueError(f"unknown aspect '{aspect}'; use one of {list(ASPECTS)}")
+    rounds = max(1, min(4, rounds or LOCAL_ROUNDS))
+    speed = _speed()
+    presets = {k: v for k, v in _pose_presets().items() if not k.startswith("_")}
+    notes: list[str] = []
+    fl = await _acquire_pipeline_lock()
+    try:
+        # guide context for the planner (local tokens are free: give it the descriptions and concepts)
+        ctx_lines, pool, chars_ref = [], [], []
+        if S.get("project"):
+            proj, info = current()
+            all_e = _entries(proj)
+            chosen = [_find_entry(proj, n, all_e) for n in entries or []]
+            if chosen:
+                ctx_lines = [_planner_entry(e) for e in chosen]
+            else:
+                pool = [e["name"] for e in all_e if e["kind"] != "style"]
+                ctx_lines = [_planner_entry(e) for e in all_e if e["kind"] != "style"][:60]
+        preset_lines = "\n".join(f"- {k}: {v.get('_about', '')}" for k, v in presets.items())
+        speed_line = {"full": "Every character image needs a pose preset (not 'none') unless it is impossible.",
+                      "fast": "Every character image needs a pose preset (not 'none') unless it is impossible.",
+                      "fastest": "The user asked for the fastest mode: answer pose 'none'."}[speed]
+        plan_text = (f"Request: {request}\nAspect: {aspect}\n{speed_line}\n\n"
+                     + ("Guide entries in this image:\n" if not pool else
+                        "Guide entries (choose the ones in this image; none if the request names none):\n")
+                     + ("\n".join(ctx_lines) or "(no project guide: describe the art style in the prompt too)")
+                     + f"\n\nPose presets:\n{preset_lines}\n\n"
+                       "Return: prompt, pose, facing (side of the picture the figure faces), camera ('preset' keeps "
+                       "an action preset's own dramatic camera), sword (true when the request has the character "
+                       "holding a drawn sword in hand), two_handed (both hands on it)"
+                     + (", entries." if pool else "."))
+        url = await _llm_acquire(notes)
+        plan = await _llm_json(url, PLAN_SYSTEM, plan_text, _plan_schema(list(presets), pool))
+        if re.search(r"\b(sword|blade|katana|longsword)\b", request, re.I) and not re.search(
+                r"sheath|scabbard", request, re.I):
+            plan["sword"] = True  # a small model often drops it; the request is the authority
+        use_entries = list(entries or plan.get("entries") or [])
+        if S.get("project"):
+            proj, _ = current()
+            all_e = _entries(proj)
+            chars = [e for e in (_find_entry(proj, n, all_e) for n in use_entries)
+                     if e["kind"] in ("character", "creature")]
+            chars_ref = [e for e in chars if _primary_ref(e)]
+            judge_lines = [_entry_text(e, full=False) for e in (_find_entry(proj, n, all_e) for n in use_entries)]
+        else:
+            chars, judge_lines = [], []
+        n_chars = len(chars)
+        plan["heads"] = _heads_of(chars)
+        tried: list[dict] = []   # {rid, best, score, acceptable, note, problems}
+        prompt = plan["prompt"]
+        pose_path = ""
+        for rnd in range(1, rounds + 1):
+            # GPU -> ComfyUI
+            paused = await asyncio.to_thread(_llama_pause_sync)
+            if paused and rnd == 1:
+                notes.append("paused " + ", ".join(paused) + " while rendering (restarted afterwards)")
+            if rnd == 1 and speed != "fastest" and plan.get("pose") not in (None, "none") and n_chars <= 1:
+                try:
+                    await render_pose(aspect=aspect, **_pose_args(plan, presets))
+                    pose_path = S["poses"][-1]
+                except Exception as e:  # noqa: BLE001
+                    notes.append(f"pose guide failed ({str(e)[:120]}); drawn without one")
+            gen = dict(prompt=prompt, entries=use_entries, project=project, aspect=aspect,
+                       seed=seed if seed < 0 else seed + (rnd - 1) * 10, candidates=candidates,
+                       pose=pose_path or ("none" if speed != "fastest" else ""))
+            head = (await generate_image(**gen))[0]
+            rid = S["last_request"]
+            req = S["requests"][rid]
+            if not LLM_CPU:
+                await asyncio.to_thread(_comfy_free_sync)
+            # judge
+            url = await _llm_acquire(notes)
+            content = [{"type": "text", "text": (
+                f"Request: {request}\nScene prompt used: {prompt}\n"
+                + ("Checklist:\n" + "\n".join(f"- {c}" for c in req.get("checklist") or []) + "\n"
+                   if req.get("checklist") else "")
+                + ("Guide entries:\n" + "\n".join(judge_lines[:8]) + "\n" if judge_lines else "")
+                + f"There are {len(req['candidates'])} candidates.")}]
+            for e in chars_ref[:2]:
+                content += [{"type": "text", "text": f"Reference image of {e['name']} (match its look):"},
+                            {"type": "image_url", "image_url": {"url": _data_url(e['_dir'] / _primary_ref(e)['file'], 384)}}]
+            for cnd in req["candidates"]:
+                content += [{"type": "text", "text": f"Candidate {cnd['number']}:"},
+                            {"type": "image_url", "image_url": {"url": _data_url(CAND / rid / cnd['file'])}}]
+            if await asyncio.to_thread(_llm_vision, url):
+                verdict = await _llm_json(url, JUDGE_SYSTEM, content, JUDGE_SCHEMA, 1500)
+            else:
+                verdict = {"candidates": [], "best": 1, "acceptable": True,
+                           "note": "not judged (the local model has no vision projector)"}
+            nums = [c["number"] for c in req["candidates"]]
+            scores = {c.get("number"): c for c in verdict.get("candidates") or [] if c.get("number") in nums}
+            best = verdict.get("best") if verdict.get("best") in nums else (
+                max(scores, key=lambda n: scores[n].get("score", 0)) if scores else nums[0])
+            tried.append({"rid": rid, "best": best, "score": (scores.get(best) or {}).get("score", 0),
+                          "acceptable": bool(verdict.get("acceptable")), "note": verdict.get("note", ""),
+                          "problems": "; ".join(f"{n}: {c.get('problems', '')}" for n, c in scores.items())})
+            if tried[-1]["acceptable"] or rnd == rounds:
+                break
+            fix = await _llm_json(url, PLAN_SYSTEM, (
+                f"Request: {request}\nThe prompt you wrote: {prompt}\nThe judge found these problems in every "
+                f"candidate: {tried[-1]['problems']}\nRewrite the scene prompt so the next images avoid them (be "
+                "concrete and visual; keep the user's specifics). Keep the same pose preset."),
+                {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}, 800)
+            prompt = fix.get("prompt") or prompt
+        win = max(tried, key=lambda t: (t["acceptable"], t["score"]))
+        for t in tried:
+            if t is not win:
+                _close_request(t["rid"], True)
+        _save_session()
+        await pick_candidate(win["rid"], win["best"], "local judge: " + _short(win["note"], 280))
+    finally:
+        fl.release()
+        try:  # leave the GPU as we found it: stop our server, restart what we paused
+            if LLM_OWN.get("proc") and LLM_OWN["proc"].poll() is None:
+                _kill(LLM_OWN["proc"].pid)
+            for p in _llama_procs():
+                if p["ours"]:
+                    _kill(p["pid"])
+            LLM_OWN["proc"] = None
+            await asyncio.to_thread(_llama_restore_sync)
+        except Exception as e:  # noqa: BLE001
+            log("make_image cleanup failed:", e)
+    picked = SEL / f"{win['rid']}.png"
+    pose_note = ("pose: mannequin + depth model" if pose_path and speed == "full" else
+                 "pose: mannequin guide" if pose_path else "pose: none")
+    status = "" if win["acceptable"] else " NOT fully acceptable (best of what was tried)"
+    return (f"project: {_mode_text()}\nrequest: {win['rid']}\npicked: {picked}\n"
+            f"note: {_short(win['note']) or 'picked by the local judge'}{status}; {pose_note}; {len(tried)} round(s), "
+            f"{time.monotonic() - t_all:.0f} s" + (f"; {'; '.join(notes)}" if notes else "")
+            + "\nShow it with SendUserFile (don't open it). approve_image when the user likes it, discard_image if not.")
 
 
 # ---------------------------------------------------------------- startup

@@ -18,6 +18,9 @@ A Claude Code plugin that gives Claude its own image generator, running on your 
   you can save poses to the guide.
 - **Edits from red marks**: mark what's wrong in red on an image (even on a screenshot of a page) and only
   that part is redrawn. The rest stays exactly as it was.
+- **Local mode (`make_image`)**: a llama.cpp vision model on your own machine writes the prompt, picks the
+  mannequin pose and judges the candidates, so Claude spends almost no tokens per image. Claude asks which mode
+  you want at the first image request.
 - **Setup skill + script**: builds ComfyUI, downloads the model and checks that everything works on a new machine.
 
 ## Install (any machine)
@@ -54,6 +57,35 @@ project.
 - "Draw Aldric guarding the gate of Frost Keep, tactics camera."
 - "I like it, save it as aldric_gate and use it as a reference for Aldric." / "Show me the candidates."
 - "Switch to project *Space Game*." / "Clear the session."
+
+## Two modes: local judge or Claude as judge
+
+At the first image request of a conversation, Claude asks which mode to use. The answer holds for the rest of
+the conversation; say "switch to local mode" or "use Claude as judge" to change it.
+
+| Mode | How it works | Claude tokens per image |
+|---|---|---|
+| **Local** | Claude calls `make_image` once. A llama.cpp vision model writes the prompt, chooses the pose preset, judges the candidates and picks one; only the picked path and a one-line note come back. | very few |
+| **Claude as judge** | The `image-picker` subagent writes the prompt, builds the pose, looks at every candidate and picks. | many (every image is viewed) |
+
+Local mode needs a GGUF vision model and `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp),
+set in `config.json`:
+
+```json
+"llm": {"server": "<path>/llama-server", "model": "<path>/model.gguf", "mmproj": "<path>/mmproj.gguf"}
+```
+
+A 9B model with a vision projector (for example Qwen3.5-9B Q4_K_M) works. By default (`gpu_layers: 0`) it runs
+on the CPU next to ComfyUI, so FLUX stays loaded on the GPU and nothing is swapped. On an RTX 4060 laptop with a
+16-core CPU, planning takes about 15 s and judging 3 candidates about 40-50 s. With `gpu_layers` above 0 the LLM
+and ComfyUI take turns on the GPU instead; that only pays off when ComfyUI reloads FLUX quickly.
+
+A small local judge catches clear failures (a missing element, a broken checklist item, gross anatomy problems,
+signatures) but is less reliable than Claude on fine details such as fingers or the exact grip on a sword. Edits
+from marks and the pose simulator always use Claude as judge.
+
+Other llama.cpp servers that hold the GPU (for example a local assistant) are paused while ComfyUI renders and
+restarted with the same command line afterwards, the same way Ollama models are unloaded and reloaded.
 
 ## Projects
 
@@ -224,6 +256,8 @@ installed on your computer.
 | `model` | FLUX.2 klein 4B files | override the `unet` / `text_encoder` / `vae` file names |
 | `blender_path` | unset | a Blender on this computer for `render_pose` (set by `setup_blender(path=...)`); unset = Docker image |
 | `blender_image` | `local/imagen-blender:latest` | the Blender Docker image |
+| `llm` | unset | local mode: `server`, `model`, `mmproj` (paths), `port` (8093), `ctx` (8192), `gpu_layers` (0 = CPU), `threads` (8), `extra_args`, or `url` of a llama-server you run yourself |
+| `local_rounds` | `2` | local mode: judge rounds before settling for the best candidate so far |
 
 Environment variables override the file (`LOCAL_IMAGEN_HOME`, `LOCAL_IMAGEN_PROJECTS`, `COMFYUI_URL`,
 `COMFYUI_DOCKER_DIR`, `COMFYUI_MANAGE_DOCKER`, `OLLAMA_URL`, `LOCAL_IMAGEN_CANDIDATES`, `LOCAL_IMAGEN_BLENDER`,

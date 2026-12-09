@@ -43,18 +43,23 @@ Game projects live in their own folders. Each has `project.json`, `GUIDE.md`, `g
      named it.
    - Carry nothing between projects.
    - The project guide is the only source of truth.
-2. **Candidates stay private:**
+2. **Two modes, chosen by the user.** At the first new-image request, ask (with the project question) whether
+   to use **Local** (`make_image`: local llama.cpp planner + judge, almost no Claude tokens) or **Claude as
+   judge** (the image-picker flow below). Keep the answer for the conversation. In Local mode the main
+   conversation calls `make_image` itself and shows the pick with `SendUserFile`, never opening the image.
+   Never remove or bypass the Claude-judged tools: both modes must keep working.
+3. **Candidates stay private:**
    - The main conversation never calls `generate_image`, `edit_image` or `draw_simulation` itself. It
      delegates to the image-picker and shows only the picked image, with one or two lines.
    - `approve_image` runs only when the user says they like the pick.
    - End with one short line saying the image session is still up.
-3. **Style guide edits come from chat:** write only what the user said or approved. Looks go in
+4. **Style guide edits come from chat:** write only what the user said or approved. Looks go in
    `description`, personality and meaning in `concept` (never sent to the model), and design history in `notes`.
-4. **Speed:** every character image uses a mannequin pose guide **and** the depth model by default (speed
+5. **Speed:** every character image uses a mannequin pose guide **and** the depth model by default (speed
    `full`). Lower it one step only when the user asks for faster images:
    - `set_speed('fast')` turns depth off;
    - `set_speed('fastest')` also skips the mannequin.
-5. **The pose simulator workflow.** This applies to every request that creates or edits a character's
+6. **The pose simulator workflow.** This applies to every request that creates or edits a character's
    position, grip or placement, or adds a character to a scene:
    1. `simulate_pose` in the scene: over the character for an edit, or where the new one stands.
    2. Show the preview and ask whether the placement and every detail are right.
@@ -62,14 +67,14 @@ Game projects live in their own folders. Each has `project.json`, `GUIDE.md`, `g
       accessories such as the sword or scabbard.
    4. Only when the user says "draw it": run `attention_mask`, show it, then the image-picker calls
       `draw_simulation`.
-6. **Never paste, trace or blend mannequin pixels into a picture. Never blur, smudge or inpaint-fill areas.**
+7. **Never paste, trace or blend mannequin pixels into a picture. Never blur, smudge or inpaint-fill areas.**
    A region that must change is redrawn from scratch by the model, guided by depth, inside an exact mask.
-7. **Edits from the user's marks:**
+8. **Edits from the user's marks:**
    - Red marks are areas to change.
    - A green line or loop next to a red mark means "move it here".
    - The user may also mark with other colours on a preview, such as blue, purple or pink. Read the intent
      (attention point, "remove only this", a face construction guide) and map it onto the picture yourself.
-8. **Destructive steps:**
+9. **Destructive steps:**
    - `clear_session` discards every unapproved pick. If the user liked an unapproved image, back it up or
      ask before clearing.
    - Commit, push, tag or release only when the user asks. Scan the diff for private data first.
@@ -83,6 +88,8 @@ Game projects live in their own folders. Each has `project.json`, `GUIDE.md`, `g
   - `guide_list`, `guide_show`, `guide_set`, `guide_delete`;
   - `guide_add_reference`, `guide_remove_reference`.
 - **Generation:**
+  - `make_image(request, project, entries, aspect, seed, candidates, rounds)`: Local mode, the whole loop on
+    local models; returns text only;
   - `generate_image(prompt, entries, project, pose, pose_mode='' -> follows the speed, dry_run)`;
   - then `pick_candidate`, `show_candidates` (only when the user asks), `approve_image`, `discard_image`,
     `list_pending`.
@@ -137,6 +144,26 @@ Anchor points (mannequin joints in render pixels, mapped into the scene):
 - A character request with no pose is refused (`POSE_REQUIRED`) unless the speed is `fastest` or
   `pose="none"`. `none` is for images a single mannequin can't pose: several characters, a face close-up, or
   Blender not set up.
+
+**`make_image` (Local mode)**
+- Takes a file lock (`locks/local-pipeline.lock`), so only one local run uses the GPU at a time.
+- **Plan:** the llama.cpp model gets the request, each entry's name, concept and checklist (not its looks: the
+  server adds those) and the pose presets. It returns JSON: a scene prompt of at most 60 words, a preset, facing,
+  camera and a sword flag. The sword flag is forced on when the request names a drawn sword, because the 9B
+  model often drops it. Heads come from the entry's description (`"7 heads"`), default 7.
+- **Render:** `render_pose` (unless the speed is `fastest` or there are several characters), then
+  `generate_image`, so prompts, references and the depth model are exactly the Claude-judged ones.
+- **Judge:** the model sees the candidates at 512 px plus up to 2 character references, with the full entry
+  text and checklist, and returns per-candidate problems, scores, the best one and `acceptable`.
+  Signatures and lettering make a candidate unacceptable.
+- **Retry:** if nothing is acceptable, the planner rewrites the prompt from the problems and a new request
+  renders (`local_rounds`, default 2). The best request wins; the others are closed. `pick_candidate` stores the
+  winner.
+- **GPU:** `llm.gpu_layers` 0 (default) runs the LLM on the CPU (`-ngl 0 --no-mmproj-offload`), so ComfyUI keeps
+  FLUX loaded. With `gpu_layers` above 0, the LLM and ComfyUI swap (`/free`, then the LLM restarts). Every
+  llama-server on the GPU is paused before rendering (command line saved in `backend.json`
+  `paused_llama`) and restarted afterwards, also by `stop_backend`. Servers started by the plugin carry
+  `--alias local-imagen-judge` and are only stopped, never restored.
 
 **`edit_image`**
 - Each mark or mask area is repainted in its own crop at about 1 MP and pasted back. The modes:
@@ -259,6 +286,15 @@ Anchor points (mannequin joints in render pixels, mapped into the scene):
 
 ## 7. Status and open ideas
 
+- v1.7.0 adds Local mode (`make_image`) with a llama.cpp planner and judge, and pauses/restarts other
+  llama-servers around ComfyUI. Measured with Qwen3.5-9B Q4_K_M on a 16-core laptop CPU: load about 6 s, plan
+  13-30 s, judging 3 candidates 40-50 s. Measured on the GPU: judging takes about 13 s, but after ComfyUI's `/free`
+  the next FLUX load took 6 minutes. That is why the CPU is the default.
+  - The local judge's per-candidate reasons are often inaccurate (it described a running figure as standing),
+    but its picks were sensible in the tests. Treat it as a filter for clear failures.
+  - stable-diffusion.cpp (llama.cpp's sister project) supports FLUX.2 klein, but not the ComfyUI graphs used
+    here (multi-reference latents, RefControl depth LoRA, differential-diffusion masks). Moving away from
+    ComfyUI is an open idea, not done.
 - v1.6.1 adds two things:
   - `attention_mask(exclude=...)`, with `extra` areas added after the exclusion;
   - exact mask edits: nothing changes outside an attention mask.
