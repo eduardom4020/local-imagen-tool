@@ -43,10 +43,12 @@ Game projects live in their own folders. Each has `project.json`, `GUIDE.md`, `g
      named it.
    - Carry nothing between projects.
    - The project guide is the only source of truth.
-2. **Two modes, chosen by the user.** At the first new-image request, ask (with the project question) whether
-   to use **Local** (`make_image`: local llama.cpp planner + judge, almost no Claude tokens) or **Claude as
-   judge** (the image-picker flow below). Keep the answer for the conversation. In Local mode the main
-   conversation calls `make_image` itself and shows the pick with `SendUserFile`, never opening the image.
+2. **Three modes, chosen by the user.** At the first new-image request, ask (with the project question) whether
+   to use **Local** (`make_image`: local llama.cpp planner + judge, almost no Claude tokens), **Local + Claude
+   check** (the same, then Claude opens only the 512 px `check:` copy and looks for drawing mistakes), or
+   **Claude as judge** (the image-picker flow below). Keep the answer for the conversation. In the Local modes the
+   main conversation calls `make_image` itself and shows the pick with `SendUserFile`, never opening the full
+   image.
    Never remove or bypass the Claude-judged tools: both modes must keep working.
 3. **Candidates stay private:**
    - The main conversation never calls `generate_image`, `edit_image` or `draw_simulation` itself. It
@@ -159,11 +161,55 @@ Anchor points (mannequin joints in render pixels, mapped into the scene):
 - **Retry:** if nothing is acceptable, the planner rewrites the prompt from the problems and a new request
   renders (`local_rounds`, default 2). The best request wins; the others are closed. `pick_candidate` stores the
   winner.
+- **Readable mannequin (`_render_readable_pose`):** what the image-picker does by eye. About 49 small parts-pass
+  renders in one Blender run (7 camera azimuths x the preset's arms or 3 placements of each free arm, i.e. not
+  holding a sword), each scored by `_readability`: hidden elbows/knees, limbs over the torso or head, foreshortened
+  limbs, hands/feet mostly hidden, figure small in the frame. The best is rendered full size with depth. Ties go to
+  the preset's arms. With flying_kick it chose azimuth 20 + a guard arm, Claude's own choice.
+- **Pose sentence (`_describe_pose`):** each limb's bend and direction, sword grip, airborne, camera, from the
+  chosen spec; appended to the planner's scene prompt (the planner no longer describes limbs, up to 90 words of
+  face, setting and light). This replicates the picker's long limb-by-limb prompts.
+- **Candidates:** `local_candidates` (6) per round in make_image.
+- **Pose check fallback:** joints DWPose can't read on the mannequin (tilted or airborne poses) are compared with
+  Blender's positions instead, aligned on Blender's torso, at 1.5x tolerance, when the candidate's detection has
+  confidence 0.6 or more.
+- **Sheet mode (`judge='sheet'`):** planning as above, then one round = mannequin (first round only), render,
+  pose gate with re-rolls, and a contact sheet of the passing candidates (`sessions/<id>/sheets/<rid>-partial.jpg`,
+  red PARTIAL banner, numbered tiles). The plan is stored in `S["local_plans"][rid]`; `retry_of` + `feedback`
+  rewrites the prompt locally and renders a new round with the same mannequin. `finalize_image` upscales the pick
+  with Real-ESRGAN (`upscale_model`, default RealESRGAN_x4plus, downloaded into the container on first use) to
+  2x; `approve_image` files that final version. First live test: 2 rounds (3 and 2.5 min) plus 15 s to finalize.
+- **Pose gate:** candidates whose pose check fails never reach the judge; if none passes, new seeds are rendered
+  with the same prompt (`pose_rerolls`, 2), then the closest two are judged and the result is marked not
+  acceptable. When the request draws a sword the guide describes as sheathed, `ONE_SWORD_TEXT` is appended to
+  the prompt (FLUX otherwise often draws a drawn sword plus a hilt in the scabbard).
+- **Inspection (`local_inspect`, off by default, warning only):** after judging, the best-ranked candidates
+  (up to 2) are checked zoomed in: one call per quarter ("anything wrong here?") plus one whole-picture call
+  that lists sword hilts and the scabbard size. Score = flagged quarters + 2 for extra hilts + 1 for a long
+  scabbard; below 2 passes. Measured twice on one known-bad image and five approved ones: the bad image scored
+  highest both times (2 and 6), but 1-3 good images also reached 2 or more. A "verify this claim" second pass
+  rejected the real mistakes too. That's why it never rejects, and why the **Local + Claude check** mode exists:
+  Claude looking at one 512 px copy costs about 500 tokens and catches these reliably.
 - **GPU:** `llm.gpu_layers` 0 (default) runs the LLM on the CPU (`-ngl 0 --no-mmproj-offload`), so ComfyUI keeps
   FLUX loaded. With `gpu_layers` above 0, the LLM and ComfyUI swap (`/free`, then the LLM restarts). Every
   llama-server on the GPU is paused before rendering (command line saved in `backend.json`
   `paused_llama`) and restarted afterwards, also by `stop_backend`. Servers started by the plugin carry
   `--alias local-imagen-judge` and are only stopped, never restored.
+
+**Pose check (`_pose_fidelity`, used by `generate_image` and `make_image`)**
+- DWPose whole-body ONNX (`<home>/models/dw-ll_ucoco_384.onnx`, downloaded on first use) run with
+  `cv2.dnn` on a 288x384 crop around the mannequin's `figure_bbox_px` (padded 25%).
+- The reference is DWPose run on the mannequin render itself (cached as `dwpose_ref` in the pose json), not
+  Blender's joints: the detector places hips about 0.15 torso lengths higher than the hip sockets, and comparing
+  detection with detection cancels that. Joints it sees with confidence under 0.5 on the mannequin are not judged.
+- The candidate's shoulders and hips are aligned onto the mannequin's (similarity fit), then elbows, wrists, knees
+  and ankles are measured in torso lengths; only detections with confidence 0.45 or more count. Toes are left out
+  (a raised foot's toe was matched to the other foot).
+- Validated on 21 candidates of one running pose with a low sword: every failure was real (sword sheathed instead
+  of held, a second sword, a different stance), and every pass followed the mannequin. Before the visibility rule,
+  the far raised leg caused false failures.
+- Experiments with the same pose, 6 seeds each: current settings, character reference cropped to head and chest,
+  and depth LoRA 1.2 all matched 2 of 6. Selection plus re-rolls is what helps, not those settings.
 
 **`edit_image`**
 - Each mark or mask area is repainted in its own crop at about 1 MP and pasted back. The modes:
@@ -285,6 +331,11 @@ Anchor points (mannequin joints in render pixels, mapped into the scene):
    - tag or publish a GitHub release only if asked.
 
 ## 7. Status and open ideas
+
+- v1.8.0: the pose check and pose gate, the "Local + Claude check" mode, the experimental local inspection, the
+  sword-arm choice in the planner, and `--disable-dynamic-vram` in the compose file. With ComfyUI's dynamic VRAM
+  loader, on an 8 GB GPU with the depth LoRA, every candidate after the first stalled for 5-11 minutes; with the
+  classic loader each takes 35-50 s. Existing installs need the new compose file copied to their docker dir.
 
 - v1.7.0 adds Local mode (`make_image`) with a llama.cpp planner and judge, and pauses/restarts other
   llama-servers around ComfyUI. Measured with Qwen3.5-9B Q4_K_M on a 16-core laptop CPU: load about 6 s, plan

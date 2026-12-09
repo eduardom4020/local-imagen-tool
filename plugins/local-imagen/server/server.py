@@ -982,6 +982,156 @@ async def run_workflow(c: httpx.AsyncClient, wf: dict, timeout=900) -> bytes:
         await asyncio.sleep(0.5)
 
 
+# ---------------------------------------------------------------- pose check (does the picture follow the mannequin?)
+# DWPose (whole-body keypoints, Apache 2.0) runs on the CPU through OpenCV, inside the mannequin's bounding box. It is
+# run on the mannequin render too, and the candidate is compared with that (not with Blender's joint positions), so
+# the detector's own habits cancel out (e.g. it puts hips higher than the mannequin's hip sockets). The candidate's
+# torso is aligned onto the mannequin's (similarity transform), then each elbow, wrist, knee and ankle is measured in
+# torso lengths. Only confident detections count: a far leg hidden behind the body is often snapped onto the other
+# leg by the detector, so it is reported as unchecked instead of wrong.
+POSE_MODEL_URL = "https://huggingface.co/yzd-v/DWPose/resolve/main/dw-ll_ucoco_384.onnx"
+POSE_MODEL = HOME / "models" / "dw-ll_ucoco_384.onnx"
+POSE_TOL = float(setting("pose_tolerance", "LOCAL_IMAGEN_POSE_TOLERANCE", 0.5))   # torso lengths
+POSE_MIN_CONF = 0.45
+COCO_WB = {"left_shoulder": 5, "right_shoulder": 6, "left_elbow": 7, "right_elbow": 8, "left_wrist": 9,
+           "right_wrist": 10, "left_hip": 11, "right_hip": 12, "left_knee": 13, "right_knee": 14, "left_ankle": 15,
+           "right_ankle": 16}
+POSE_LIMBS = {"left leg": ["left_knee", "left_ankle"], "right leg": ["right_knee", "right_ankle"],
+              "left arm": ["left_elbow", "left_wrist"], "right arm": ["right_elbow", "right_wrist"]}
+_POSE_NET: dict = {}
+
+
+def _pose_net():
+    import cv2
+    import numpy as np
+    if "net" not in _POSE_NET:
+        if not POSE_MODEL.exists():
+            POSE_MODEL.parent.mkdir(parents=True, exist_ok=True)
+            tmp = POSE_MODEL.with_suffix(".part")
+            with httpx.stream("GET", POSE_MODEL_URL, follow_redirects=True, timeout=600) as r:
+                r.raise_for_status()
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_bytes(1 << 20):
+                        f.write(chunk)
+            tmp.replace(POSE_MODEL)
+        _POSE_NET["net"] = cv2.dnn.readNetFromONNX(str(POSE_MODEL))
+    return _POSE_NET["net"]
+
+
+def _detect_pose(img_bgr, box) -> tuple:
+    """DWPose keypoints (133 x [x, y]) and confidences for the figure inside box (x0, y0, x1, y1)."""
+    import cv2
+    import numpy as np
+    net = _pose_net()
+    x0, y0, x1, y1 = box
+    cx, cy, w, h = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) * 1.25, (y1 - y0) * 1.25
+    if w / h > 288 / 384:
+        h = w * 384 / 288
+    else:
+        w = h * 288 / 384
+    M = cv2.getAffineTransform(np.float32([[cx - w / 2, cy - h / 2], [cx + w / 2, cy - h / 2],
+                                           [cx - w / 2, cy + h / 2]]),
+                               np.float32([[0, 0], [288, 0], [0, 384]]))
+    crop = cv2.warpAffine(img_bgr, M, (288, 384), flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255))
+    x = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32)
+    x = (x - np.array([123.675, 116.28, 103.53], np.float32)) / np.array([58.395, 57.12, 57.375], np.float32)
+    net.setInput(x.transpose(2, 0, 1)[None])
+    a, b = net.forward(net.getUnconnectedOutLayersNames())
+    sx, sy = (a, b) if a.shape[-1] == 576 else (b, a)
+    px, py = sx[0].argmax(1) / 2.0, sy[0].argmax(1) / 2.0
+    conf = np.minimum(sx[0].max(1), sy[0].max(1))
+    pts = np.stack([px, py, np.ones_like(px)], 1) @ cv2.invertAffineTransform(M).T
+    return pts, conf
+
+
+def _similarity_fit(src, dst):
+    import cv2
+    import numpy as np
+    ms, md = src.mean(0), dst.mean(0)
+    s, d = src - ms, dst - md
+    U, S, Vt = np.linalg.svd(d.T @ s)
+    if np.linalg.det(U @ Vt) < 0:
+        U[:, -1] *= -1
+    R = U @ Vt
+    sc = S.sum() / max((s ** 2).sum(), 1e-9)
+    return lambda p: (sc * (R @ (p - ms).T)).T + md
+
+
+def _pose_reference(pose_png: Path) -> dict | None:
+    """The mannequin's joints as DWPose sees them (cached in the pose's json), or None if it has no joint data."""
+    import cv2
+    import numpy as np
+    js = pose_png.with_suffix(".json")
+    if pose_png.stem.endswith("-depth"):
+        js = pose_png.with_name(pose_png.stem[:-6] + ".json")
+        pose_png = pose_png.with_name(pose_png.stem[:-6] + ".png")
+    info = _load(js, {}) if js.exists() else {}
+    if not info.get("joints_px") or not info.get("figure_bbox_px") or not pose_png.exists():
+        return None
+    if not info.get("dwpose_ref"):
+        pts, conf = _detect_pose(cv2.imread(str(pose_png)), info["figure_bbox_px"])
+        ref = {}
+        for k, i in COCO_WB.items():
+            bl = info["joints_px"].get(k)
+            # [x, y, seen]: joints the detector can't see clearly even on the mannequin (a far leg behind the
+            # body, a hand behind the back) are ambiguous in a drawing too, so they aren't checked
+            ref[k] = ([float(pts[i, 0]), float(pts[i, 1]), True] if conf[i] >= 0.5 or not bl
+                      else [bl[0], bl[1], False])
+        info["dwpose_ref"] = ref
+        _save(js, info)
+    return {"ref": info["dwpose_ref"], "box": info["figure_bbox_px"], "width": info["width"],
+            "blender": {k: info["joints_px"][k] for k in COCO_WB if k in info["joints_px"]}}
+
+
+def _pose_fidelity(pose_png: Path, image: Path) -> dict | None:
+    """How far each limb of the drawn figure is from the mannequin, in torso lengths. None if it can't be checked."""
+    import cv2
+    import numpy as np
+    try:
+        r = _pose_reference(Path(pose_png))
+        if not r:
+            return None
+        img = cv2.imread(str(image))
+        k = img.shape[1] / r["width"]
+        ref = {j: np.array(v[:2], float) * k for j, v in r["ref"].items()}
+        seen = {j for j, v in r["ref"].items() if len(v) < 3 or v[2]}
+        pts, conf = _detect_pose(img, [c * k for c in r["box"]])
+        torso = ["left_shoulder", "right_shoulder", "left_hip", "right_hip"]
+        if min(conf[COCO_WB[j]] for j in torso) < 0.3:
+            return {"ok": False, "worst": None, "limbs": {}, "unchecked": list(POSE_LIMBS),
+                    "text": "no clear figure found where the mannequin stands"}
+        T = _similarity_fit(np.array([pts[COCO_WB[j], :2] for j in torso]), np.array([ref[j] for j in torso]))
+        L = np.linalg.norm((ref["left_shoulder"] + ref["right_shoulder"]) / 2 - (ref["left_hip"] + ref["right_hip"]) / 2)
+        # fallback for joints the detector can't read on the mannequin (tilted or airborne poses): Blender's exact
+        # positions, aligned on Blender's torso, with a looser tolerance (the detector's hips sit ~0.15 higher)
+        bl = {j: np.array(v[:2], float) * k for j, v in (r.get("blender") or {}).items()}
+        Tb = Lb = None
+        if all(j in bl for j in torso):
+            Tb = _similarity_fit(np.array([pts[COCO_WB[j], :2] for j in torso]), np.array([bl[j] for j in torso]))
+            Lb = np.linalg.norm((bl["left_shoulder"] + bl["right_shoulder"]) / 2 - (bl["left_hip"] + bl["right_hip"]) / 2)
+        limbs, unchecked, scaled = {}, [], {}
+        for limb, js in POSE_LIMBS.items():
+            errs = []
+            for j in js:
+                c = conf[COCO_WB[j]]
+                if j in seen and c >= POSE_MIN_CONF:
+                    errs.append(float(np.linalg.norm(T(pts[COCO_WB[j], :2][None])[0] - ref[j]) / L))
+                elif Tb is not None and j in bl and c >= 0.6:
+                    errs.append(float(np.linalg.norm(Tb(pts[COCO_WB[j], :2][None])[0] - bl[j]) / Lb) / 1.5)
+            if errs:
+                limbs[limb] = round(max(errs), 2)
+            else:
+                unchecked.append(limb)
+        worst = max(limbs.values()) if limbs else None
+        off = [f"{n} {v:g}" for n, v in limbs.items() if v > POSE_TOL]
+        text = (f"pose OFF: {', '.join(off)}" if off else "pose matches") + (
+            f" (unchecked: {', '.join(unchecked)})" if unchecked else "")
+        return {"ok": not off, "worst": worst, "limbs": limbs, "unchecked": unchecked, "text": text}
+    except Exception as e:  # noqa: BLE001  (the check must never break a generation)
+        log("pose check failed:", e)
+        return None
+
+
 # ---------------------------------------------------------------- prompt planning
 def _pose_ref(pose: str) -> dict:
     """generate_image(pose=...): a render_pose image (path or name from this session), any pose image file, or a
@@ -1150,7 +1300,7 @@ def _open_request(request_id: str) -> tuple[str, dict]:
 def _close_request(rid: str, delete_selected: bool):
     shutil.rmtree(CAND / rid, ignore_errors=True)
     if delete_selected:
-        for f in (SEL / f"{rid}.png", SEL / f"{rid}.json"):
+        for f in (SEL / f"{rid}.png", SEL / f"{rid}.json", SEL / f"{rid}-check.jpg", SEL / f"{rid}-final.png"):
             f.unlink(missing_ok=True)
     S["requests"].pop(rid, None)
     if S["last_request"] == rid:
@@ -1188,11 +1338,23 @@ mcp = MCPServer(
         "MODE: ASK WITH THE PROJECT. At the first new-image request of a conversation, ask (together with the "
         "project question, one question card) which mode to use, unless the user already said: 'Local' = "
         "make_image runs the whole loop on local llama.cpp models (prompt, mannequin pose, judging) and returns "
-        "only the picked path, so it costs almost no Claude tokens; 'Claude as judge' = the image-picker subagent "
-        "flow below (better judging, many more tokens). Keep the answer for the conversation until the user "
-        "changes it. In Local mode call make_image(request, project, entries) yourself from the main conversation "
-        "(no subagent) and show the result with SendUserFile(<picked path>) without opening the image yourself; "
-        "the note it returns is enough for your one-line caption. If make_image says LOCAL_LLM_NOT_CONFIGURED or "
+        "only the picked path, so it costs almost no Claude tokens; 'Local + Claude sheet' = the local model only "
+        "plans (prompt, mannequin), ComfyUI renders, the pose check drops candidates that don't follow the "
+        "mannequin, and YOU judge the rest from one contact sheet in the chat (~1,000-1,500 tokens per round); "
+        "'Claude as judge' = the image-picker subagent flow below (most thorough, ~90,000 tokens). Keep the "
+        "answer for the conversation until the user changes it. In both Local modes call make_image yourself "
+        "from the main conversation (no subagent). 'Local': make_image(request, project, entries) and show the "
+        "result with SendUserFile(<picked path>) without opening the full image. 'Local + Claude sheet' (the "
+        "user agreed the sheets appear in their chat): make_image(request, project, entries, judge='sheet'); "
+        "open the 'sheet (PARTIAL)' image it returns and say in one line that it is PARTIAL (candidates, not the "
+        "final image). Judge strictly: the pose matches the mannequin; no extra, missing, merged or floating "
+        "hands, feet, legs or fingers; no cloth tip turning into a body part; no duplicated or oversized weapon; "
+        "the expression, the action and every element of the request; consistency with the guide. If one is "
+        "good, pick_candidate(request_id, number), then finalize_image(request_id) and show the FINAL image "
+        "(open it; label it FINAL). If none is, make_image(judge='sheet', retry_of=<request id>, feedback=<what "
+        "was wrong, in visible terms>) and judge the new PARTIAL sheet; after 3 rounds without a good one, show "
+        "the best and say what is still wrong. "
+        "The note make_image returns is enough for your one-line caption. If make_image says LOCAL_LLM_NOT_CONFIGURED or "
         "fails, tell the user in one line and offer the Claude-judged flow. Edits from marks and the pose "
         "simulator always use the Claude-judged tools.\n\n"
         "CANDIDATE WORKFLOW (Claude as judge). Every generate_image call renders N candidates (default 3, set_candidate_count) and "
@@ -1798,8 +1960,24 @@ async def generate_image(prompt: str, entries: list[str] | None = None, project:
                 cands.append({"number": i, "file": f"cand_{i}.png", "seed": s,
                               "seconds": round(time.monotonic() - t0, 1)})
                 out += [f"Candidate {i} (seed {s})", _preview(png, preview_size)]
+        if pose.strip():  # measure how closely each candidate follows the mannequin (CPU, ~0.1 s each)
+            try:
+                pp = _pose_ref(pose)["path"]
+                for cd in cands:
+                    f = await asyncio.to_thread(_pose_fidelity, Path(pp), rdir / cd["file"])
+                    if f:
+                        cd["pose_check"] = f
+                        out[2 * (cd["number"] - 1)] += f" - {f['text']}"
+            except Exception as e:  # noqa: BLE001
+                log("pose check skipped:", e)
     finally:
         BUSY -= 1
+    pose_line = ""
+    if any(cd.get("pose_check") for cd in cands):
+        pose_line = ("\nPose check (DWPose vs the mannequin; limb error in torso lengths, over "
+                     f"{POSE_TOL:g} = off): " + "; ".join(f"{cd['number']}: {cd['pose_check']['text']}"
+                                                          for cd in cands if cd.get("pose_check"))
+                     + ". Prefer candidates whose pose matches.")
     meta = {"request_id": rid, "created": now_iso(), "project": plan["project"], "prompt": prompt,
             "full_prompt": plan["text"], "entries": plan["entries"], "checklist": plan["checklist"],
             "width": w, "height": h, "steps": steps, "model": MODEL, "speed": speed,
@@ -1814,7 +1992,8 @@ async def generate_image(prompt: str, entries: list[str] | None = None, project:
     S["last_request"] = rid
     _save_session()
     head = (f"{'[' + startup + '] ' if startup else ''}Request {rid} ({_mode_text()}): {n} candidates, {w}x{h}, "
-            f"{posing}, {time.monotonic() - t_all:.0f} s total.\nReferences:\n{ref_lines}{notes}{checklist}\n"
+            f"{posing}, {time.monotonic() - t_all:.0f} s total.\nReferences:\n{ref_lines}{notes}{checklist}"
+            f"{pose_line}\n"
             f"Now call pick_candidate(request_id='{rid}', number=<best>). Present only the picked image; "
             "do not show or mention the other candidates unless the user asks.")
     return [head, *out]
@@ -1876,7 +2055,8 @@ async def approve_image(request_id: str = "", name: str = "", reference_for: lis
         while final.exists():
             k += 1
             final = day / f"{stem}_{k}.png"
-        shutil.move(str(sel), str(final))
+        fin = SEL / f"{rid}-final.png"
+        shutil.move(str(fin if fin.exists() else sel), str(final))  # the finalized (upscaled) version if made
         side = {kk: v for kk, v in req.items() if kk not in ("candidates", "project")}
         side.update(seed=seed, approved=now_iso(), project=pj["name"] if pj else None)
         _save(final.with_suffix(".json"), side)
@@ -3970,6 +4150,13 @@ LLM_CFG = {"server": "", "model": "", "mmproj": "", "host": "127.0.0.1", "port":
            **(CFG.get("llm") or {})}
 LLM_CPU = int(LLM_CFG.get("gpu_layers") or 0) == 0
 LOCAL_ROUNDS = int(setting("local_rounds", "LOCAL_IMAGEN_ROUNDS", 2))
+# Experimental, off by default: in tests the zoomed check flagged the known-bad image but also 1-3 of 5 good ones.
+LOCAL_INSPECT = str(setting("local_inspect", "LOCAL_IMAGEN_INSPECT", False)).lower() not in ("false", "0", "no")
+LOCAL_INSPECT_MAX = 2   # candidates inspected per round (best-ranked first), ~1 min each on the CPU
+# re-renders (new seeds, same prompt) when no candidate follows the mannequin pose
+POSE_REROLLS = int(setting("pose_rerolls", "LOCAL_IMAGEN_POSE_REROLLS", 2))
+# candidates per round in make_image (the pose gate drops roughly half; the Claude-judged flow used 2 x 3)
+LOCAL_CANDIDATES = int(setting("local_candidates", "LOCAL_IMAGEN_LOCAL_CANDIDATES", 6))
 LLM_OWN: dict = {"proc": None}
 DETACHED = 0x00000008 | 0x00000200 | 0x08000000 if sys.platform == "win32" else 0
 
@@ -4192,12 +4379,19 @@ PLAN_SYSTEM = (
     "thing the user asked for. Where the request leaves pose, expression or action open, choose ones that fit the "
     "entry's concept, written as visible things ('mid-leap, arms loose, light smile'). Never copy concept text, "
     "story names or symbolism into the prompt: the image model draws words literally. Never mention a mannequin. "
-    "Do NOT describe the characters' looks, outfit or colours (the server adds them): at most 60 words of scene. "
+    "Do NOT describe the characters' looks, outfit or colours (the server adds them), and do NOT describe the "
+    "limbs or body position (the server adds an exact pose description from the mannequin). Write up to 90 "
+    "words: the action in one phrase, the face in visible detail (brows, eyes, mouth), what clothes and props "
+    "do (wind, motion), the setting with concrete details, the light. "
+    "Where the request and a guide entry's 'always shows' differ (e.g. the guide says the sword is sheathed, the "
+    "request has it drawn), the request wins: write what the request asks, never the guide's version. "
     "Pick a pose preset for the main character (the closest one; 'none' when there is no character, several "
     "characters, or a face close-up). Answer with JSON only."
 )
 JUDGE_SYSTEM = (
-    "You are a strict art director judging candidate images for one request. Compare every candidate on, in "
+    "You are a strict art director judging candidate images for one request. The request is the authority: where "
+    "it differs from a guide entry (e.g. it has a sword drawn that the guide describes as sheathed), what the "
+    "request asks is correct and is never a problem. Compare every candidate on, in "
     "order: 1) the checklist (every 'must show' present, no 'must NOT show'); 2) every specific element of the "
     "request present and correct (count them); 3) consistency with the reference image(s): face, hair, outfit, "
     "colours, art style; 4) anatomy: hands, fingers, faces, eyes, limbs; 5) artifacts: duplicated or fused objects, "
@@ -4235,7 +4429,8 @@ def _plan_schema(presets: list[str], entry_names: list[str]) -> dict:
         "facing": {"type": "string", "enum": ["left", "right"]},
         "camera": {"type": "string", "enum": ["preset", "front", "three-quarter", "side", "low-heroic"]},
         "sword": {"type": "boolean"}, "two_handed": {"type": "boolean"},
-    }, "required": ["prompt", "pose", "facing", "camera", "sword", "two_handed"]}
+        "sword_arm": {"type": "string", "enum": list(SWORD_ARMS)},
+    }, "required": ["prompt", "pose", "facing", "camera", "sword", "two_handed", "sword_arm"]}
     if entry_names:
         s["properties"]["entries"] = {"type": "array", "items": {"type": "string", "enum": entry_names}}
         s["required"].append("entries")
@@ -4250,9 +4445,111 @@ JUDGE_SCHEMA = {"type": "object", "properties": {
     "required": ["candidates", "best", "acceptable", "note"]}
 
 
+# Inspection: a small vision model misses small mistakes when it looks at a whole picture, and it can't count
+# reliably. Two things worked in tests (one known-bad image, five approved ones): asking about each zoomed quarter
+# separately ("anything wrong here?"), where real mistakes got flagged in 2-3 quarters and good images in 0-1, and
+# listing every sword hilt and the scabbard's size on the whole picture. A second "verify this claim" pass rejected
+# real mistakes too, so it isn't used.
+TILE_SYSTEM = (
+    "You check one zoomed part of an AI-generated illustration for drawing mistakes. Things cut off by the edge of "
+    "this crop are normal, ignore them. Look for: a hand, foot, boot, leg or face that is not connected to the "
+    "character's body (or a third one); the tip of a scarf, cape, ribbon or sash that looks like fingers, a hand or "
+    "a face; a second sword or a sword hilt that should not be there; a weapon or scabbard that is absurdly large; "
+    "body parts fused into clothes or objects. Answer with JSON only. If nothing is wrong, return an empty list."
+)
+TILE_SCHEMA = {"type": "object", "properties": {"mistakes": {"type": "array", "items": {
+    "type": "object", "properties": {"what": {"type": "string"}, "sure": {"type": "string", "enum": ["yes", "maybe"]}},
+    "required": ["what", "sure"]}}}, "required": ["mistakes"]}
+WHOLE_SYSTEM = ("You inspect an AI-generated illustration. Be literal: list only what is drawn, with its position "
+                "in the picture and what it is attached to. Answer with JSON only.")
+WHOLE_SCHEMA = {"type": "object", "properties": {
+    "sword_hilts": {"type": "array", "description": "every sword grip or hilt, in a hand or in a scabbard",
+                    "items": {"type": "object", "properties": {"position": {"type": "string"},
+                                                               "attached_to": {"type": "string"}},
+                              "required": ["position", "attached_to"]}},
+    "scabbard_length": {"type": "string", "enum": ["no scabbard", "shorter than the legs", "about leg length",
+                                                   "longer than the legs"]}},
+    "required": ["sword_hilts", "scabbard_length"]}
+
+
+ONE_SWORD_TEXT = ("There is only one sword: it is drawn and held in the hand; the scabbard on the belt is empty, "
+                  "with no hilt in it.")
+
+
+def _sword_consistent(prompt: str, plan: dict) -> str:
+    """With a drawn sword, drop any 'sheathed' clause the planner copied from the guide and state one sword."""
+    if not plan.get("sword"):
+        return prompt
+    prompt = prompt.replace(ONE_SWORD_TEXT, "")
+    parts = [p for p in re.split(r"(?<=[,.;])\s+", prompt) if not re.search(r"sheath|scabbard", p, re.I)]
+    out = " ".join(parts).strip().rstrip(" ,;.")
+    if plan.get("one_sword") and ONE_SWORD_TEXT not in out:
+        out += ". " + ONE_SWORD_TEXT
+    return out
+
+
+def _expected_swords(request: str, chars: list[dict], drawn: bool) -> int:
+    """How many sword hilts may appear: one per character whose guide or request has a sword (two for dual
+    wielding). A drawn sword is the same sword as the sheathed one in the guide, not a second one."""
+    if re.search(r"\b(two|dual|twin|both) (swords|blades|katanas)\b", request, re.I):
+        return 2 * max(1, len(chars))
+    n = sum(1 for e in chars if re.search(r"\b(sword|blade|katana)", " ".join(
+        [str(e.get("description", ""))] + list(e.get("must_have") or [])), re.I))
+    return max(n, 1 if drawn or re.search(r"\b(sword|blade|katana)", request, re.I) else 0)
+
+
+def _zoom_url(im, size: int = 768) -> str:
+    import base64
+    r = size / max(im.size)
+    im = im.resize((max(1, int(im.width * r)), max(1, int(im.height * r))), PILImage.LANCZOS)
+    buf = io.BytesIO()
+    im.convert("RGB").save(buf, "JPEG", quality=90)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+async def _inspect(url: str, path: Path, swords: int) -> dict:
+    """Zoomed inspection of one candidate. Returns ok, score and short findings."""
+    im = PILImage.open(path).convert("RGB")
+    W, H = im.size
+    findings, tiles = [], 0
+    for name, box in {"top-left": (0, 0, W // 2, H // 2), "top-right": (W // 2, 0, W, H // 2),
+                      "bottom-left": (0, H // 2, W // 2, H), "bottom-right": (W // 2, H // 2, W, H)}.items():
+        v = await _llm_json(url, TILE_SYSTEM, [
+            {"type": "text", "text": f"The {name} quarter of the picture, zoomed:"},
+            {"type": "image_url", "image_url": {"url": _zoom_url(im.crop(box))}}], TILE_SCHEMA, 400)
+        ms = [m for m in v.get("mistakes") or [] if m.get("what")]
+        if ms:
+            tiles += 1
+            findings += [f"{name}: {_short(m['what'], 80)}" for m in ms[:2]]
+    score = tiles
+    w = await _llm_json(url, WHOLE_SYSTEM, [{"type": "text", "text": "The picture:"},
+                                            {"type": "image_url", "image_url": {"url": _zoom_url(im, 896)}}],
+                        WHOLE_SCHEMA, 600)
+    hilts = len(w.get("sword_hilts") or [])
+    if swords and hilts > swords:
+        score += 2
+        findings.append(f"{hilts} sword hilts, expected {swords} (a second sword?)")
+    if w.get("scabbard_length") == "longer than the legs":
+        score += 1
+        findings.append("the scabbard looks longer than the legs")
+    return {"ok": score < 2, "score": score, "findings": findings}
+
+
+SWORD_ARMS = {  # the planner's words for where the sword arm goes -> render_pose right_arm overrides
+    "preset": None,
+    "raised": {"aim": {"up": 1, "forward": 0.3, "out": 0.2}, "elbow": 20},
+    "forward": {"aim": {"forward": 1, "out": 0.1}, "elbow": 10},
+    "low behind": {"aim": {"down": 0.8, "back": 0.8, "out": 0.5}, "elbow": 10, "wrist_tilt": 40},
+    "low in front": {"aim": {"down": 1, "forward": 0.5, "out": 0.1}, "elbow": 15},
+}
+
+
 def _pose_args(plan: dict, presets: dict) -> dict:
     name = plan["pose"]
     spec: dict = {"preset": name}
+    arm = SWORD_ARMS.get(plan.get("sword_arm") or "preset")
+    if arm and plan.get("sword") and not plan.get("two_handed"):
+        spec["right_arm"] = arm
     has_sword = bool(presets.get(name, {}).get("props"))
     if plan.get("sword") and not has_sword:
         spec["props"] = [{"type": "sword", "hand": "right", "two_handed": bool(plan.get("two_handed"))}]
@@ -4265,6 +4562,196 @@ def _pose_args(plan: dict, presets: dict) -> dict:
     elif cam == "low-heroic":
         args.update(view="three-quarter", elevation=-15, distance=2.8)
     return args
+
+
+# ---- readable mannequin: what the image-picker does by eye (render, look, adjust), as a search + a score.
+# The parts pass (each body part in a flat colour) shows what is visible from each camera. A good pose guide has every
+# elbow, knee, hand and foot visible, limbs not folded over the torso or head, limbs not pointing at the camera, and
+# the figure framed large. In a test with flying_kick, the search picked azimuth 20 with the free arm in a guard,
+# the same choice Claude made after 5 hand-made renders.
+POSE_LIMB_PARTS = {"left_arm": ["left_upper_arm", "left_forearm", "left_hand"],
+                   "right_arm": ["right_upper_arm", "right_forearm", "right_hand"],
+                   "left_leg": ["left_thigh", "left_shin", "left_foot"],
+                   "right_leg": ["right_thigh", "right_shin", "right_foot"]}
+POSE_MID_JOINTS = {"left_arm": ("left_elbow", ["left_upper_arm", "left_forearm"]),
+                   "right_arm": ("right_elbow", ["right_upper_arm", "right_forearm"]),
+                   "left_leg": ("left_knee", ["left_thigh", "left_shin"]),
+                   "right_leg": ("right_knee", ["right_thigh", "right_shin"])}
+POSE_CHAINS = {"left_arm": ["left_shoulder", "left_elbow", "left_wrist"],
+               "right_arm": ["right_shoulder", "right_elbow", "right_wrist"],
+               "left_leg": ["left_hip", "left_knee", "left_ankle"],
+               "right_leg": ["right_hip", "right_knee", "right_ankle"]}
+FREE_ARM_VARIANTS = {
+    "guard": {"aim": {"forward": 0.4, "up": 0.2, "out": 0.5}, "elbow": 100, "hand": "fist"},
+    "raised": {"aim": {"up": 0.7, "out": 0.6, "forward": 0.2}, "elbow": 70, "hand": "fist"},
+    "out": {"aim": {"out": 1, "up": 0.15, "back": 0.2}, "elbow": 30, "hand": "fist"},
+}
+
+
+def _readability(info: dict, parts_png: Path) -> dict:
+    """Penalty (lower = easier to read) and reasons for one parts-pass render."""
+    import cv2
+    import numpy as np
+    names = list(info["parts"])
+    cols = np.array([info["parts"][n] for n in names], float)
+    a = np.asarray(PILImage.open(parts_png).convert("RGB"), float)
+    d = ((a[:, :, None, :] - cols[None, None]) ** 2).sum(-1)
+    lab = d.argmin(-1)
+    lab[d.min(-1) > 900] = -1
+    idx = {n: i for i, n in enumerate(names)}
+    J = info["joints_px"]
+
+    def hull_of(parts):
+        m = np.isin(lab, [idx[p] for p in parts if p in idx])
+        ys, xs = np.nonzero(m)
+        h = np.zeros(lab.shape, np.uint8)
+        if len(xs) > 2:
+            cv2.fillConvexPoly(h, cv2.convexHull(np.stack([xs, ys], 1).astype(np.int32)), 1)
+        return h > 0
+
+    torso, head = hull_of(["chest", "abdomen", "pelvis", "neck"]), hull_of(["head"])
+    tl = float(np.linalg.norm(np.array(J["neck"]) - np.array(J["root"])))
+    pen, why = 0.0, []
+    for limb, parts in POSE_LIMB_PARTS.items():
+        j, ok = POSE_MID_JOINTS[limb]
+        x, y = (int(round(v)) for v in J[j])
+        if not np.isin(lab[max(0, y - 3):y + 4, max(0, x - 3):x + 4], [idx[p] for p in ok]).any():
+            pen += 2
+            why.append(f"{j} hidden")
+        lm = np.isin(lab, [idx[p] for p in parts])
+        if lm.sum():
+            ov = float((lm & torso).sum() / lm.sum())
+            if ov > 0.15:
+                pen += 4 * ov
+                why.append(f"{limb} over the torso")
+            if head.sum() and (lm & head).sum() / head.sum() > 0.15:
+                pen += 3
+                why.append(f"{limb} over the head")
+        c = [np.array(J[k]) for k in POSE_CHAINS[limb]]
+        l2 = float((np.linalg.norm(c[1] - c[0]) + np.linalg.norm(c[2] - c[1])) / max(tl, 1))
+        if l2 < 0.9:
+            pen += 3 * (0.9 - l2)
+            why.append(f"{limb} foreshortened")
+    px = {n: int((lab == idx[n]).sum()) for n in ("left_hand", "right_hand", "left_foot", "right_foot")}
+    return {"pen": pen, "why": why, "px": px, "tl": tl}
+
+
+def _pose_words(aim) -> str:
+    if isinstance(aim, str):
+        return aim.replace("-", " and ")
+    words = {"forward": "forward", "back": "back", "up": "up", "down": "down", "out": "out to the side",
+             "in": "across the body", "across": "across the body"}
+    comps = sorted(((abs(v), k if v >= 0 else {"forward": "back", "up": "down", "out": "in"}.get(k, k))
+                    for k, v in (aim or {}).items() if isinstance(v, (int, float)) and v), reverse=True)
+    if not comps:
+        return ""
+    top = comps[0][0]
+    return " and ".join(words.get(k, k) for m, k in comps if m >= 0.35 * top)
+
+
+def _describe_pose(spec: dict, cam: dict) -> str:
+    """The mannequin's pose in words, so the prompt and the depth map tell FLUX the same thing."""
+    bits = []
+    for side in ("left", "right"):
+        leg = spec.get(f"{side}_leg") or {}
+        if leg:
+            k = float(leg.get("knee", 0) or 0)
+            bend = "straight" if k < 25 else "slightly bent" if k < 80 else "sharply bent at the knee"
+            dirw = _pose_words(leg.get("aim"))
+            bits.append(f"{side} leg {bend}" + (f", thigh pointing {dirw}" if dirw else ""))
+    for side in ("left", "right"):
+        arm = spec.get(f"{side}_arm") or {}
+        if arm:
+            e = float(arm.get("elbow", 0) or 0)
+            bend = "straight" if e < 25 else "slightly bent" if e < 80 else "bent at the elbow"
+            dirw = _pose_words(arm.get("aim"))
+            hand = {"fist": ", fist clenched", "open": ", open hand"}.get(str(arm.get("hand", "")), "")
+            bits.append(f"{side} arm {bend}" + (f", reaching {dirw}" if dirw else "") + hand)
+    for p in spec.get("props") or []:
+        if p.get("type") == "sword":
+            bits.append(("both hands" if p.get("two_handed") else f"{p.get('hand', 'right')} hand")
+                        + " gripping the sword")
+    lift = float((spec.get("root") or {}).get("lift", 0) or 0)
+    if lift > 0.3:
+        bits.append("airborne, both feet off the ground")
+    el, az = float(cam.get("elevation", 5)), abs(float(cam.get("azimuth", 0)))
+    view = "front view" if az < 15 else "three-quarter view" if az <= 55 else "side view"
+    view = ("low angle looking up, " if el < -8 else "seen from above, " if el > 15 else "") + view
+    return "Exact pose: " + "; ".join(bits) + f"; {view}."
+
+
+async def _render_readable_pose(args: dict, aspect: str, notes: list) -> tuple[str, str]:
+    """Search camera angles and free-arm placements for the most readable mannequin, render it full size (with the
+    depth map at speed 'full') and return (mannequin path, pose sentence)."""
+    spec0, hint = _resolve_pose(args["pose"])
+    held = {p.get("hand", "right") for p in spec0.get("props") or [] if p.get("type") == "sword"}
+    two = any(p.get("two_handed") for p in spec0.get("props") or [] if p.get("type") == "sword")
+    free = [] if two else [f"{s_}_arm" for s_ in ("left", "right") if s_ not in held]
+    user_arm = isinstance(args["pose"], dict) and any(k.endswith("_arm") for k in args["pose"])
+    if user_arm:
+        free = [a for a in free if a not in args["pose"]]
+    if "elevation" in args:
+        el, dist = float(args["elevation"]), float(args.get("distance", 2.8))
+    else:
+        el, dist = float(hint.get("elevation", 5)), float(hint.get("distance", 4.0))
+    if args.get("view") in POSE_VIEWS and args.get("view") != "three-quarter":
+        a0 = POSE_VIEWS[args["view"]]
+        azs = sorted({a0, -a0})
+    else:
+        azs = [-60, -40, -20, 0, 20, 40, 60]
+    variants = [(None, None)] + [(arm, v) for arm in free for v in FREE_ARM_VARIANTS]
+    heads = float(args.get("heads", 7))
+    sdir = POSES / f"search-{uuid.uuid4().hex[:6]}"
+    jobs, meta = [], []
+    w, h = ASPECTS.get(aspect, ASPECTS["portrait"])
+    sw, sh = 320, max(256, round(320 * h / w / 16) * 16)
+    for az in azs:
+        for arm, v in variants:
+            spec = json.loads(json.dumps(spec0))
+            if arm:
+                spec[arm] = FREE_ARM_VARIANTS[v]
+            jobs.append({"name": f"v{len(jobs):03d}", "width": sw, "height": sh, "samples": 1, "color_sides": False,
+                         "outputs": ["parts"], "detail": [], "show": [],
+                         "figure": {"heads": heads, "build": 1.0, "shoulders": 1.0, "hips": 1.0}, "pose": spec,
+                         "camera": {"azimuth": az, "elevation": el, "distance": dist, "ortho": False,
+                                    "margin": 0.06}})
+            meta.append({"azimuth": az, "spec": spec, "variant": f"{arm}:{v}" if arm else "preset"})
+    try:
+        t0 = time.monotonic()
+        await asyncio.to_thread(_render_jobs, jobs, sdir, 1200)
+        res = []
+        for jb, m in zip(jobs, meta):
+            info = _load(sdir / f"{jb['name']}.json", {})
+            if info.get("parts") and (sdir / f"{jb['name']}-parts.png").exists():
+                res.append({**m, **await asyncio.to_thread(_readability, info, sdir / f"{jb['name']}-parts.png")})
+        if not res:
+            raise RuntimeError("no readable renders")
+        mx = {k: max(r["px"][k] for r in res) or 1 for k in res[0]["px"]}
+        mtl = max(r["tl"] for r in res) or 1
+        for r in res:
+            for k, v_ in r["px"].items():
+                if v_ / mx[k] < 0.4:
+                    r["pen"] += 1.5 + 3 * (0.4 - v_ / mx[k]) / 0.4
+                    r["why"].append(f"{k} mostly hidden")
+            if r["tl"] / mtl < 0.8:
+                r["pen"] += 4 * (0.8 - r["tl"] / mtl)
+                r["why"].append("figure small in the frame")
+        # least penalty; ties go to the preset's own arms, then to the camera nearest the preset's
+        a_pref = float(hint.get("azimuth", 35))
+        best = min(res, key=lambda r: (round(r["pen"], 1), r["variant"] != "preset", abs(r["azimuth"] - a_pref)))
+        notes.append(f"mannequin: {len(jobs)} camera/arm variants scored in {time.monotonic() - t0:.0f} s, "
+                     f"chose azimuth {best['azimuth']}, arms {best['variant']}"
+                     + (f" (still: {', '.join(best['why'][:3])})" if best["why"] else ""))
+        chosen, cam = best["spec"], {"azimuth": best["azimuth"], "elevation": el, "distance": dist}
+    except Exception as e:  # noqa: BLE001  (fall back to the planner's own camera)
+        log("pose search failed:", e)
+        notes.append(f"mannequin search skipped ({str(e)[:80]})")
+        chosen, cam = spec0, {"azimuth": float(hint.get("azimuth", 35)), "elevation": el, "distance": dist}
+    finally:
+        shutil.rmtree(sdir, ignore_errors=True)
+    await render_pose(pose=chosen, azimuth=cam["azimuth"], elevation=cam["elevation"], distance=cam["distance"],
+                      aspect=aspect, heads=heads)
+    return S["poses"][-1], _describe_pose(chosen, cam)
 
 
 async def _acquire_pipeline_lock(timeout: float = 3600) -> FileLock:
@@ -4280,9 +4767,169 @@ async def _acquire_pipeline_lock(timeout: float = 3600) -> FileLock:
             await asyncio.sleep(2)
 
 
+SHEETS_DIR = SDIR / "sheets"
+# finalize_image: Real-ESRGAN (BSD-3) through ComfyUI's built-in upscale nodes. The general model kept the soft
+# watercolour shading in a side-by-side test; the anime model flattens it into crisper line art.
+UPSCALERS = {
+    "RealESRGAN_x4plus.pth": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+    "RealESRGAN_x4plus_anime_6B.pth":
+        "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth",
+}
+UPSCALE_MODEL = str(setting("upscale_model", "LOCAL_IMAGEN_UPSCALE_MODEL", "RealESRGAN_x4plus.pth"))
+
+
+async def _ensure_upscaler(name: str):
+    async with httpx.AsyncClient(timeout=30) as c:
+        have = (await c.get(f"{COMFY}/object_info/UpscaleModelLoader")).json()[
+            "UpscaleModelLoader"]["input"]["required"]["model_name"]
+    have = have[1].get("options", []) if have and have[0] == "COMBO" else have[0]
+    if name in have:
+        return
+    if name not in UPSCALERS or not MANAGE_DOCKER:
+        raise RuntimeError(f"the upscale model {name} isn't in ComfyUI's models/upscale_models; put it there "
+                           f"({UPSCALERS.get(name, 'see the README')})")
+    code = (f"import urllib.request; urllib.request.urlretrieve({UPSCALERS[name]!r}, "
+            f"'/opt/ComfyUI/models/upscale_models/{name}')")
+    r = await asyncio.to_thread(_run, ["docker", "exec", "comfyui", "python", "-c", code], None, 600)
+    if r.returncode != 0:
+        raise RuntimeError("downloading the upscale model failed: " + (r.stderr or r.stdout)[-400:])
+
+
 @tool
-async def make_image(request: str, project: str = "", entries: list[str] | None = None, aspect: str = "portrait",
-                     seed: int = -1, candidates: int = 0, rounds: int = 0) -> str:
+async def finalize_image(request_id: str = "", scale: float = 2.0, model: str = "") -> str:
+    """Make the FINAL, full-quality version of the picked candidate (after pick_candidate): the full-resolution
+    render is upscaled with Real-ESRGAN (default 2x, e.g. 896x1152 -> 1792x2304), keeping the picture exactly as it
+    is, only sharper and larger. approve_image then files this final version. Show it to the user as the FINAL image.
+    scale: 1.5-4. model: an upscale model file name (default from config 'upscale_model', RealESRGAN_x4plus.pth;
+    RealESRGAN_x4plus_anime_6B.pth gives crisper, flatter line art)."""
+    rid, req = _open_request(request_id)
+    sel = SEL / f"{rid}.png"
+    if not req.get("picked") or not sel.exists():
+        raise ValueError(f"request {rid} has no picked candidate yet; call pick_candidate first")
+    scale = max(1.5, min(4.0, float(scale)))
+    name = model or UPSCALE_MODEL
+    t0 = time.monotonic()
+    await _backend_ready()
+    await _ensure_upscaler(name)
+    async with httpx.AsyncClient(timeout=600) as c:
+        img = await upload_ref(c, sel)
+        wf = {"1": {"class_type": "LoadImage", "inputs": {"image": img}},
+              "2": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": name}},
+              "3": {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["2", 0], "image": ["1", 0]}},
+              "4": {"class_type": "ImageScaleBy", "inputs": {"image": ["3", 0], "upscale_method": "lanczos",
+                                                             "scale_by": scale / 4.0}},
+              "5": {"class_type": "PreviewImage", "inputs": {"images": ["4", 0]}}}
+        png = await run_workflow(c, wf)
+    out = SEL / f"{rid}-final.png"
+    _write_bytes(out, png)
+    w, h = PILImage.open(out).size
+    req["final"] = {"file": out.name, "size": [w, h], "upscaler": name, "scale": scale}
+    _save_session()
+    return (f"FINAL image: {out} ({w}x{h}, {name}, {time.monotonic() - t0:.0f} s). Show it to the user as the final "
+            "image (open it, or SendUserFile). approve_image files this version.")
+
+
+def _contact_sheet(rid: str, cands: list[dict], round_no: int) -> Path:
+    """One small image with the candidates side by side, numbered, marked PARTIAL (it's not the final image)."""
+    from PIL import ImageDraw, ImageFont
+    tile_h = 512 if len(cands) <= 3 else 460   # about the size the image-picker judges at
+    tiles = []
+    for c in cands:
+        im = PILImage.open(CAND / rid / c["file"]).convert("RGB")
+        im = im.resize((round(im.width * tile_h / im.height), tile_h), PILImage.LANCZOS)
+        tiles.append(im)
+    per_row = 3 if len(tiles) <= 6 else 4
+    rows = [tiles[i:i + per_row] for i in range(0, len(tiles), per_row)]
+    gap, head = 8, 34
+    W = max(sum(t.width for t in r) + gap * (len(r) + 1) for r in rows)
+    H = head + len(rows) * (tile_h + gap) + gap
+    sheet = PILImage.new("RGB", (W, H), (245, 245, 245))
+    d = ImageDraw.Draw(sheet)
+    try:
+        big, small = ImageFont.load_default(size=26), ImageFont.load_default(size=18)
+    except TypeError:
+        big = small = ImageFont.load_default()
+    d.rectangle([0, 0, W, head], fill=(200, 60, 40))
+    label = f"PARTIAL - round {round_no} - not the final image"
+    while d.textlength(label, font=small) > W - 20 and len(label) > 12:
+        label = label[:-4] + "..." if not label.endswith("...") else label[:-4] + "..."
+    d.text((10, 4), label, fill="white", font=small)
+    k = 0
+    for r, row in enumerate(rows):
+        x = gap
+        for t in row:
+            y = head + gap + r * (tile_h + gap)
+            sheet.paste(t, (x, y))
+            c = cands[k]
+            d.rectangle([x, y, x + 40, y + 36], fill=(20, 20, 20))
+            d.text((x + 10, y + 3), str(c["number"]), fill="white", font=big)
+            x += t.width + gap
+            k += 1
+    SHEETS_DIR.mkdir(parents=True, exist_ok=True)
+    out = SHEETS_DIR / f"{rid}-partial.jpg"
+    sheet.save(out, "JPEG", quality=88)
+    return out
+
+
+async def _sheet_round(st: dict, notes: list, t_all: float) -> str:
+    """One Claude-judged round: render (mannequin once), pose gate, contact sheet. Returns the text for Claude."""
+    speed = _speed()
+    paused = await asyncio.to_thread(_llama_pause_sync)
+    if paused:
+        notes.append("paused " + ", ".join(paused) + " while rendering (restarted afterwards)")
+    if not st.get("pose_path") and st.get("want_pose"):
+        try:
+            st["pose_path"], st["pose_text"] = await _render_readable_pose(st["pose_args"], st["aspect"], notes)
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"pose guide failed ({str(e)[:120]}); drawn without one")
+    gen = dict(prompt=(st["prompt"] + " " + st.get("pose_text", "")).strip(), entries=st["entries"],
+               project=st["project"], aspect=st["aspect"],
+               seed=st["seed"] if st["seed"] < 0 else st["seed"] + 10 * st["round"],
+               candidates=st["candidates"] or LOCAL_CANDIDATES,
+               pose=st.get("pose_path") or ("none" if speed != "fastest" else ""))
+    await generate_image(**gen)
+    rid = S["last_request"]
+    req = S["requests"][rid]
+    rerolls = 0
+    for _ in range(POSE_REROLLS):
+        checked = [c for c in req["candidates"] if c.get("pose_check")]
+        if not checked or any(c["pose_check"]["ok"] for c in checked):
+            break
+        _close_request(rid, True)
+        gen["seed"] = random.randrange(2**31)
+        await generate_image(**gen)
+        rid = S["last_request"]
+        req = S["requests"][rid]
+        rerolls += 1
+    pool = [c for c in req["candidates"] if (c.get("pose_check") or {}).get("ok", True)]
+    pose_missed = not pool
+    if pose_missed:
+        pool = sorted(req["candidates"], key=lambda c: c["pose_check"].get("worst") or 0)
+    st["round"] += 1
+    sheet = await asyncio.to_thread(_contact_sheet, rid, pool, st["round"])
+    S.setdefault("local_plans", {})[rid] = {k: v for k, v in st.items() if k != "pose_args"} | {
+        "pose_args": st.get("pose_args")}
+    _save_session()
+    lines = [f"{c['number']}: {(c.get('pose_check') or {}).get('text', 'no pose check')}" for c in pool]
+    hidden = len(req["candidates"]) - len(pool)
+    return (f"project: {_mode_text()}\nrequest: {rid}\nsheet (PARTIAL): {sheet}\n"
+            f"candidates on the sheet: {', '.join(str(c['number']) for c in pool)}"
+            + (f" ({hidden} left out: pose didn't match the mannequin)" if hidden and not pose_missed else "")
+            + (f"\nWARNING: no candidate matched the mannequin pose after {rerolls + 1} tries; all are shown"
+               if pose_missed else "")
+            + f"\npose check: {'; '.join(lines)}\nprompt used: {st['prompt']}\n"
+            + (f"notes: {'; '.join(notes)}\n" if notes else "")
+            + f"time: {time.monotonic() - t_all:.0f} s\n"
+            "Open the sheet and tell the user it is PARTIAL. Judge every candidate strictly (anatomy, extra or "
+            "merged parts, props, expression, the request, the guide). Then either pick_candidate(request_id, number) "
+            "and finalize_image(request_id) for the full-quality FINAL image, or make_image(judge='sheet', "
+            f"retry_of='{rid}', feedback='<what was wrong, in visible terms>') for another round.")
+
+
+@tool
+async def make_image(request: str = "", project: str = "", entries: list[str] | None = None,
+                     aspect: str = "portrait", seed: int = -1, candidates: int = 0, rounds: int = 0,
+                     judge: str = "local", retry_of: str = "", feedback: str = "") -> str:
     """LOCAL MODE: make one image end to end on local models and return only text (no images reach Claude).
     A llama.cpp model writes the prompt and chooses the mannequin pose, ComfyUI renders the candidates, the same
     model judges them by sight and the best one is picked (as pick_candidate does), so approve_image /
@@ -4296,11 +4943,47 @@ async def make_image(request: str, project: str = "", entries: list[str] | None 
     aspect: portrait, square, landscape, tall, wide. seed: -1 = random. candidates: 0 = the session default.
     rounds: judge rounds before settling for the best so far (0 = default, 2): when no candidate is acceptable, the
             prompt is rewritten from the judge's findings and new candidates are rendered.
+    judge: 'local' (the local model picks; text-only result) or 'sheet' (Claude judges: the local model only
+           plans; the candidates that pass the pose check come back as ONE contact sheet marked PARTIAL, about
+           1,000-1,500 tokens to look at; then pick_candidate + finalize_image, or another round).
+    retry_of / feedback (judge='sheet'): start another round of an earlier sheet request with the same plan and
+           mannequin; the local model rewrites the prompt from Claude's feedback (what was wrong, in visible terms).
     Takes about 1-3 minutes per round (the LLM runs on the CPU by default, so FLUX stays on the GPU). Needs the
     "llm" settings in
     ~/.local-imagen/config.json, or a running llama-server with a vision projector.
     """
     t_all = time.monotonic()
+    if judge not in ("local", "sheet"):
+        raise ValueError("judge must be 'local' or 'sheet'")
+    if retry_of:  # another Claude-judged round of an earlier sheet
+        st = dict((S.get("local_plans") or {}).get(retry_of) or {})
+        if not st:
+            raise ValueError(f"no sheet request '{retry_of}' in this session")
+        _open_for_request(st["project"])
+        notes: list[str] = []
+        fl = await _acquire_pipeline_lock()
+        try:
+            if feedback.strip():
+                url = await _llm_acquire(notes)
+                fix = await _llm_json(url, PLAN_SYSTEM, (
+                    f"Request: {st['request']}\nThe prompt you wrote: {st['prompt']}\nThe art director rejected "
+                    f"the images: {feedback}\nRewrite the scene prompt so the next images avoid these problems (be "
+                    "concrete and visual; keep the user's specifics). The pose stays the same."),
+                    {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}, 800)
+                st["prompt"] = _sword_consistent(fix.get("prompt") or st["prompt"], st.get("plan") or {})
+            return await _sheet_round(st, notes, t_all)
+        finally:
+            fl.release()
+            try:
+                for p in _llama_procs():
+                    if p["ours"]:
+                        _kill(p["pid"])
+                LLM_OWN["proc"] = None
+                await asyncio.to_thread(_llama_restore_sync)
+            except Exception as e:  # noqa: BLE001
+                log("make_image cleanup failed:", e)
+    if not request.strip():
+        raise ValueError("request is required (or retry_of for another round of a sheet)")
     _open_for_request(project)
     if aspect not in ASPECTS:
         raise ValueError(f"unknown aspect '{aspect}'; use one of {list(ASPECTS)}")
@@ -4332,7 +5015,9 @@ async def make_image(request: str, project: str = "", entries: list[str] | None 
                      + f"\n\nPose presets:\n{preset_lines}\n\n"
                        "Return: prompt, pose, facing (side of the picture the figure faces), camera ('preset' keeps "
                        "an action preset's own dramatic camera), sword (true when the request has the character "
-                       "holding a drawn sword in hand), two_handed (both hands on it)"
+                       "holding a drawn sword in hand), two_handed (both hands on it), sword_arm (where the sword "
+                       "hand goes when the request says so, e.g. 'held low behind him' = 'low behind'; else "
+                       "'preset')"
                      + (", entries." if pool else "."))
         url = await _llm_acquire(notes)
         plan = await _llm_json(url, PLAN_SYSTEM, plan_text, _plan_schema(list(presets), pool))
@@ -4351,26 +5036,59 @@ async def make_image(request: str, project: str = "", entries: list[str] | None 
             chars, judge_lines = [], []
         n_chars = len(chars)
         plan["heads"] = _heads_of(chars)
+        swords = _expected_swords(request, chars, bool(plan.get("sword")))
+        # the guide says the sword is sheathed and the request draws it: FLUX then often draws both, and the small
+        # planner sometimes copies "sheathed" from the guide; the prompt must say one sword, in hand
+        plan["one_sword"] = bool(
+            plan.get("sword") and swords <= len(chars) and not re.search(r"sheath|scabbard", request, re.I)
+            and any(re.search(r"sheath|scabbard", " ".join([str(e.get("description", ""))]
+                                                          + list(e.get("must_have") or [])), re.I) for e in chars))
+        plan["prompt"] = _sword_consistent(plan["prompt"], plan)
+        if judge == "sheet":  # Claude judges from a contact sheet; the local model only planned
+            want_pose = speed != "fastest" and plan.get("pose") not in (None, "none") and n_chars <= 1
+            st = {"request": request, "project": project, "entries": use_entries, "aspect": aspect, "seed": seed,
+                  "candidates": candidates, "prompt": plan["prompt"], "round": 0, "pose_path": "",
+                  "plan": {"sword": plan.get("sword"), "one_sword": plan.get("one_sword")},
+                  "want_pose": want_pose, "pose_args": _pose_args(plan, presets) if want_pose else None}
+            return await _sheet_round(st, notes, t_all)
         tried: list[dict] = []   # {rid, best, score, acceptable, note, problems}
         prompt = plan["prompt"]
-        pose_path = ""
+        pose_path, pose_text = "", ""
+        rerolls = 0
         for rnd in range(1, rounds + 1):
+            pose_missed = False
             # GPU -> ComfyUI
             paused = await asyncio.to_thread(_llama_pause_sync)
             if paused and rnd == 1:
                 notes.append("paused " + ", ".join(paused) + " while rendering (restarted afterwards)")
             if rnd == 1 and speed != "fastest" and plan.get("pose") not in (None, "none") and n_chars <= 1:
                 try:
-                    await render_pose(aspect=aspect, **_pose_args(plan, presets))
-                    pose_path = S["poses"][-1]
+                    pose_path, pose_text = await _render_readable_pose(_pose_args(plan, presets), aspect, notes)
                 except Exception as e:  # noqa: BLE001
                     notes.append(f"pose guide failed ({str(e)[:120]}); drawn without one")
-            gen = dict(prompt=prompt, entries=use_entries, project=project, aspect=aspect,
-                       seed=seed if seed < 0 else seed + (rnd - 1) * 10, candidates=candidates,
+            gen = dict(prompt=(prompt + " " + pose_text).strip(), entries=use_entries, project=project,
+                       aspect=aspect, seed=seed if seed < 0 else seed + (rnd - 1) * 10,
+                       candidates=candidates or LOCAL_CANDIDATES,
                        pose=pose_path or ("none" if speed != "fastest" else ""))
             head = (await generate_image(**gen))[0]
             rid = S["last_request"]
             req = S["requests"][rid]
+            # pose gate: only candidates that follow the mannequin go to the judge; when none does, render new
+            # seeds (same prompt) up to POSE_REROLLS times, then fall back to the closest ones
+            for _ in range(POSE_REROLLS):
+                checked = [c for c in req["candidates"] if c.get("pose_check")]
+                if not checked or any(c["pose_check"]["ok"] for c in checked):
+                    break
+                _close_request(rid, True)
+                gen["seed"] = random.randrange(2**31)
+                head = (await generate_image(**gen))[0]
+                rid = S["last_request"]
+                req = S["requests"][rid]
+                rerolls += 1
+            pool = [c for c in req["candidates"] if (c.get("pose_check") or {}).get("ok", True)]
+            if not pool:
+                pool = sorted(req["candidates"], key=lambda c: c["pose_check"].get("worst") or 0)[:2]
+                pose_missed = True
             if not LLM_CPU:
                 await asyncio.to_thread(_comfy_free_sync)
             # judge
@@ -4380,25 +5098,53 @@ async def make_image(request: str, project: str = "", entries: list[str] | None 
                 + ("Checklist:\n" + "\n".join(f"- {c}" for c in req.get("checklist") or []) + "\n"
                    if req.get("checklist") else "")
                 + ("Guide entries:\n" + "\n".join(judge_lines[:8]) + "\n" if judge_lines else "")
-                + f"There are {len(req['candidates'])} candidates.")}]
+                + ("Exactly one sword, drawn and held in the hand, is correct here; a second sword or a hilt "
+                   "still in the scabbard is a mistake.\n" if plan.get("one_sword") else "")
+                + f"There are {len(pool)} candidates.")}]
             for e in chars_ref[:2]:
                 content += [{"type": "text", "text": f"Reference image of {e['name']} (match its look):"},
                             {"type": "image_url", "image_url": {"url": _data_url(e['_dir'] / _primary_ref(e)['file'], 384)}}]
-            for cnd in req["candidates"]:
+            for cnd in pool:
                 content += [{"type": "text", "text": f"Candidate {cnd['number']}:"},
                             {"type": "image_url", "image_url": {"url": _data_url(CAND / rid / cnd['file'])}}]
             if await asyncio.to_thread(_llm_vision, url):
                 verdict = await _llm_json(url, JUDGE_SYSTEM, content, JUDGE_SCHEMA, 1500)
             else:
-                verdict = {"candidates": [], "best": 1, "acceptable": True,
+                verdict = {"candidates": [], "best": pool[0]["number"], "acceptable": True,
                            "note": "not judged (the local model has no vision projector)"}
-            nums = [c["number"] for c in req["candidates"]]
+            nums = [c["number"] for c in pool]
             scores = {c.get("number"): c for c in verdict.get("candidates") or [] if c.get("number") in nums}
             best = verdict.get("best") if verdict.get("best") in nums else (
                 max(scores, key=lambda n: scores[n].get("score", 0)) if scores else nums[0])
+            acceptable = bool(verdict.get("acceptable"))
+            note = verdict.get("note", "")
+            if pose_missed:
+                acceptable = False
+                note = f"no candidate followed the mannequin pose after {rerolls + 1} tries (closest kept). {note}"
+            problems = "; ".join(f"{n}: {c.get('problems', '')}" for n, c in scores.items())
+            # the overall judge misses small mistakes (a third foot, a cape tip that becomes a hand, a second
+            # hilt): inspect the best-ranked candidates zoomed in, until one passes
+            inspected = []
+            if LOCAL_INSPECT and await asyncio.to_thread(_llm_vision, url):
+                order = [best] + sorted((n for n in nums if n != best),
+                                        key=lambda n: -(scores.get(n) or {}).get("score", 0))
+                for n in order[:LOCAL_INSPECT_MAX]:
+                    cnd = next(c for c in req["candidates"] if c["number"] == n)
+                    insp = await _inspect(url, CAND / rid / cnd["file"], swords)
+                    inspected.append((n, insp))
+                    if insp["ok"]:
+                        if n != best:
+                            note = f"candidate {n}: the judge's first choice had drawing mistakes"
+                        best = n
+                        break
+                else:  # advisory only: the check also flags many good images, so it never rejects on its own
+                    best, ib = min(inspected, key=lambda x: x[1]["score"])
+                    note = (f"{note} Possible drawing mistakes (experimental check): "
+                            f"{'; '.join(ib['findings'][:3])}")
+            pc = next((c.get("pose_check") for c in req["candidates"] if c["number"] == best), None)
             tried.append({"rid": rid, "best": best, "score": (scores.get(best) or {}).get("score", 0),
-                          "acceptable": bool(verdict.get("acceptable")), "note": verdict.get("note", ""),
-                          "problems": "; ".join(f"{n}: {c.get('problems', '')}" for n, c in scores.items())})
+                          "acceptable": acceptable, "note": note, "problems": problems,
+                          "inspected": [n for n, _ in inspected], "pose_check": (pc or {}).get("text")})
             if tried[-1]["acceptable"] or rnd == rounds:
                 break
             fix = await _llm_json(url, PLAN_SYSTEM, (
@@ -4406,7 +5152,7 @@ async def make_image(request: str, project: str = "", entries: list[str] | None 
                 f"candidate: {tried[-1]['problems']}\nRewrite the scene prompt so the next images avoid them (be "
                 "concrete and visual; keep the user's specifics). Keep the same pose preset."),
                 {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}, 800)
-            prompt = fix.get("prompt") or prompt
+            prompt = _sword_consistent(fix.get("prompt") or prompt, plan)
         win = max(tried, key=lambda t: (t["acceptable"], t["score"]))
         for t in tried:
             if t is not win:
@@ -4428,11 +5174,23 @@ async def make_image(request: str, project: str = "", entries: list[str] | None 
     picked = SEL / f"{win['rid']}.png"
     pose_note = ("pose: mannequin + depth model" if pose_path and speed == "full" else
                  "pose: mannequin guide" if pose_path else "pose: none")
+    if win.get("pose_check"):
+        pose_note += f" ({win['pose_check']}" + (f", {rerolls} re-render(s) for the pose" if rerolls else "") + ")"
     status = "" if win["acceptable"] else " NOT fully acceptable (best of what was tried)"
+    check = SEL / f"{win['rid']}-check.jpg"   # a small copy for the 'Local + Claude check' mode (~500 tokens)
+    try:
+        im = PILImage.open(picked).convert("RGB")
+        im.thumbnail((512, 512), PILImage.LANCZOS)
+        im.save(check, "JPEG", quality=85)
+    except OSError:
+        check = None
     return (f"project: {_mode_text()}\nrequest: {win['rid']}\npicked: {picked}\n"
-            f"note: {_short(win['note']) or 'picked by the local judge'}{status}; {pose_note}; {len(tried)} round(s), "
+            + (f"check: {check}\n" if check else "")
+            + f"note: {_short(win['note']) or 'picked by the local judge'}{status}; {pose_note}; {len(tried)} round(s), "
             f"{time.monotonic() - t_all:.0f} s" + (f"; {'; '.join(notes)}" if notes else "")
-            + "\nShow it with SendUserFile (don't open it). approve_image when the user likes it, discard_image if not.")
+            + "\nShow it with SendUserFile (don't open the full image); the check copy is a small version if you "
+              "need a look. finalize_image makes the full-quality final; approve_image when the user likes it, "
+              "discard_image if not.")
 
 
 # ---------------------------------------------------------------- startup

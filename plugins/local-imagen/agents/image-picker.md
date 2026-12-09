@@ -144,6 +144,10 @@ Judge as usual:
 
 ## 2. Judge
 Compare all candidates on, in order:
+0. The pose check: with a mannequin, `generate_image` reports per candidate whether the drawn figure follows it
+   (DWPose against the mannequin). A candidate marked `pose OFF` (a limb more than half a torso length away from
+   the mannequin's) fails unless every candidate does; then say so in your note. Look at the legs and arms yourself
+   too: limbs swapped, an extra foot or hand, or a leg in a different place are pose failures.
 1. The checklist: every "must show" item is there and no "must NOT show" item appears.
 2. Prompt adherence: every specific element asked for is present and correct (count them).
 3. Consistency with the guide: the character, creature or place matches its reference (face, hair, outfit,

@@ -66,6 +66,7 @@ the conversation; say "switch to local mode" or "use Claude as judge" to change 
 | Mode | How it works | Claude tokens per image |
 |---|---|---|
 | **Local** | Claude calls `make_image` once. A llama.cpp vision model writes the prompt, chooses the pose preset, judges the candidates and picks one; only the picked path and a one-line note come back. | very few |
+| **Local + Claude sheet** | The local model only plans (prompt, mannequin). Candidates that pass the pose check come back as one contact sheet marked PARTIAL, shown in your chat; Claude judges it, picks one or sends feedback for another round, then `finalize_image` upscales the pick 2x (Real-ESRGAN) as the FINAL image. | about 1,000-1,500 per round, plus the final |
 | **Claude as judge** | The `image-picker` subagent writes the prompt, builds the pose, looks at every candidate and picks. | many (every image is viewed) |
 
 Local mode needs a GGUF vision model and `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp),
@@ -81,8 +82,21 @@ on the CPU next to ComfyUI, so FLUX stays loaded on the GPU and nothing is swapp
 and ComfyUI take turns on the GPU instead; that only pays off when ComfyUI reloads FLUX quickly.
 
 A small local judge catches clear failures (a missing element, a broken checklist item, gross anatomy problems,
-signatures) but is less reliable than Claude on fine details such as fingers or the exact grip on a sword. Edits
-from marks and the pose simulator always use Claude as judge.
+signatures) but is less reliable than Claude on fine details such as fingers or the exact grip on a sword. Use
+**Local + Claude check** when those matter. Edits from marks and the pose simulator always use Claude as judge.
+
+**Pose check.** Every image drawn from a mannequin is checked against it: a small pose detector (DWPose, Apache
+2.0, downloaded on first use, about 130 MB, runs on the CPU in a fraction of a second) finds the drawn figure's
+elbows, wrists, knees and ankles and compares them with the mannequin's, after lining up the torsos. A limb more
+than `pose_tolerance` (0.5 torso lengths) away counts as off. Joints the detector can't see clearly on the mannequin
+itself (a leg hidden behind the body) are not judged. `generate_image` lists the result per candidate for the
+picker; `make_image` only lets matching candidates reach its judge and renders new seeds (up to `pose_rerolls`, 2)
+when none matches. In tests on one running pose, about half of the candidates matched; the rejected ones had
+the sword sheathed instead of in hand, a second sword, or a different stance.
+
+`local_inspect: true` turns on an experimental local check: the model looks at each zoomed quarter of the best
+candidates and lists sword hilts. In tests it flagged a known-bad image, but also 1-3 of 5 good ones, so it only
+adds a warning to the note and adds about a minute per inspected candidate.
 
 Other llama.cpp servers that hold the GPU (for example a local assistant) are paused while ComfyUI renders and
 restarted with the same command line afterwards, the same way Ollama models are unloaded and reloaded.
@@ -258,6 +272,11 @@ installed on your computer.
 | `blender_image` | `local/imagen-blender:latest` | the Blender Docker image |
 | `llm` | unset | local mode: `server`, `model`, `mmproj` (paths), `port` (8093), `ctx` (8192), `gpu_layers` (0 = CPU), `threads` (8), `extra_args`, or `url` of a llama-server you run yourself |
 | `local_rounds` | `2` | local mode: judge rounds before settling for the best candidate so far |
+| `local_inspect` | `false` | local mode: experimental zoomed check for drawing mistakes (warning only) |
+| `pose_tolerance` | `0.5` | pose check: how far (in torso lengths) a limb may be from the mannequin's |
+| `pose_rerolls` | `2` | local mode: re-renders with new seeds when no candidate follows the mannequin |
+| `local_candidates` | `6` | local mode: candidates per round |
+| `upscale_model` | `RealESRGAN_x4plus.pth` | `finalize_image`: the upscaler (`RealESRGAN_x4plus_anime_6B.pth` gives crisper line art) |
 
 Environment variables override the file (`LOCAL_IMAGEN_HOME`, `LOCAL_IMAGEN_PROJECTS`, `COMFYUI_URL`,
 `COMFYUI_DOCKER_DIR`, `COMFYUI_MANAGE_DOCKER`, `OLLAMA_URL`, `LOCAL_IMAGEN_CANDIDATES`, `LOCAL_IMAGEN_BLENDER`,
