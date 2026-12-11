@@ -48,6 +48,7 @@ import subprocess
 import sys
 import threading
 import time
+import contextvars
 import unicodedata
 import uuid
 from pathlib import Path
@@ -58,6 +59,7 @@ from filelock import FileLock
 from PIL import Image as PILImage
 from send2trash import send2trash
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -4169,10 +4171,77 @@ LLM_CFG = {"server": "", "model": "", "mmproj": "", "host": "127.0.0.1", "port":
            "gpu_layers": 0, "threads": 8, "extra_args": ["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"], "url": "",
            **(CFG.get("llm") or {})}
 LLM_CPU = int(LLM_CFG.get("gpu_layers") or 0) == 0
+# The vision encoder (mmproj, ~0.9 GB) is the slow part on the CPU: reading a candidate took minutes there and about
+# a second on the GPU. With mmproj_gpu (default) the CPU-mode server keeps the language model on the CPU but runs
+# the encoder on the GPU; it is stopped while ComfyUI renders (see _on_gpu) and started again to judge. If it can't
+# load on the GPU (no room), it falls back to the CPU encoder.
+LLM_MMPROJ_GPU = str(LLM_CFG.get("mmproj_gpu", True)).lower() not in ("false", "0", "no")
+# Image tokens per picture for the judge: Qwen-VL models need about 1024 to see small details (hands, hilts).
+LLM_IMAGE_MIN_TOKENS = int(LLM_CFG.get("image_min_tokens") or 1024)
+JUDGE_SIZE = int(setting("judge_size", "LOCAL_IMAGEN_JUDGE_SIZE", 896))   # long side of each candidate the judge sees
+JUDGE_GOOD = int(setting("judge_good", "LOCAL_IMAGEN_JUDGE_GOOD", 8))   # a clean candidate scoring this stops the round
 LOCAL_ROUNDS = int(setting("local_rounds", "LOCAL_IMAGEN_ROUNDS", 2))
-# Experimental, off by default: in tests the zoomed check flagged the known-bad image but also 1-3 of 5 good ones.
-LOCAL_INSPECT = str(setting("local_inspect", "LOCAL_IMAGEN_INSPECT", False)).lower() not in ("false", "0", "no")
-LOCAL_INSPECT_MAX = 2   # candidates inspected per round (best-ranked first), ~1 min each on the CPU
+# Zoomed check of the chosen candidate (4 quarters + the whole picture). In tests it flagged the known-bad image but
+# also 1-3 of 5 good ones, so it only reorders candidates, never rejects. On by default when the vision encoder runs
+# on the GPU (then it costs ~30 s a candidate; on the CPU encoder it cost minutes).
+LOCAL_INSPECT = str(setting("local_inspect", "LOCAL_IMAGEN_INSPECT", LLM_MMPROJ_GPU)).lower() not in ("false", "0",
+                                                                                                    "no")
+LOCAL_INSPECT_MAX = 2   # candidates inspected per round (best-ranked first)
+
+
+# ---- progress: long local runs (20-40 min) must keep talking to the client, which otherwise aborts a tool call
+# that sends nothing for 30 min. _step() names the current phase (and times it); a heartbeat repeats it.
+_PROGRESS: "contextvars.ContextVar[dict | None]" = contextvars.ContextVar("local_imagen_progress", default=None)
+
+
+def _step(msg: str):
+    """Mark the start of a phase: shown in progress updates and timed for the final report and the log."""
+    p = _PROGRESS.get()
+    if p is None:
+        return
+    now = time.monotonic()
+    if p["steps"]:
+        p["steps"][-1][2] = now - p["steps"][-1][1]
+    p["steps"].append([msg, now, None])
+    p["msg"] = msg
+    log("make_image step:", msg)
+
+
+def _timings() -> str:
+    p = _PROGRESS.get()
+    if not p or not p["steps"]:
+        return ""
+    now = time.monotonic()
+    out = []
+    for name, t0, took in p["steps"]:
+        out.append(f"{name} {(took if took is not None else now - t0):.0f}s")
+    return "; ".join(out)
+
+
+async def _with_progress(ctx, coro, every: float = 20):
+    """Run coro with a heartbeat: report_progress every `every` seconds with the current phase and elapsed time."""
+    p = {"msg": "starting", "steps": [], "t0": time.monotonic()}
+    tok = _PROGRESS.set(p)
+
+    async def beat():
+        n = 0
+        while True:
+            n += 1
+            try:
+                await ctx.report_progress(n, None, f"{p['msg']} ({time.monotonic() - p['t0']:.0f} s)")
+            except Exception:  # noqa: BLE001  (no progress token, closed session...)
+                pass
+            await asyncio.sleep(every)
+
+    task = asyncio.create_task(beat()) if ctx is not None else None
+    try:
+        return await coro
+    finally:
+        if task:
+            task.cancel()
+        if p["steps"]:
+            log("make_image timings:", _timings())
+        _PROGRESS.reset(tok)
 # re-renders (new seeds, same prompt) when no candidate follows the mannequin pose
 POSE_REROLLS = int(setting("pose_rerolls", "LOCAL_IMAGEN_POSE_REROLLS", 2))
 # candidates per round in make_image (the pose gate drops roughly half; the Claude-judged flow used 2 x 3)
@@ -4325,26 +4394,43 @@ async def _llm_acquire(notes: list) -> str:
             "(image-picker).")
     url = f"http://{LLM_CFG['host']}:{LLM_CFG['port']}"
     if not await asyncio.to_thread(_http_ok, url):
-        args = [srv, "-m", model, "--alias", LLM_ALIAS, "--host", LLM_CFG["host"], "--port", str(LLM_CFG["port"]),
-                "-c", str(LLM_CFG["ctx"]), "-ngl", str(LLM_CFG["gpu_layers"]), "--jinja", "-np", "1", "--no-webui",
-                *[str(a) for a in LLM_CFG.get("extra_args") or []]]
-        if LLM_CPU:
-            args += ["-t", str(LLM_CFG.get("threads") or 8)]
-        if LLM_CFG.get("mmproj") and Path(LLM_CFG["mmproj"]).exists():
-            args += ["--mmproj", LLM_CFG["mmproj"]] + (["--no-mmproj-offload"] if LLM_CPU else [])
+        has_mmproj = bool(LLM_CFG.get("mmproj") and Path(LLM_CFG["mmproj"]).exists())
+        # CPU mode: the encoder on the GPU first (fast), then all on the CPU if that can't load
+        attempts = [True, False] if (LLM_CPU and has_mmproj and LLM_MMPROJ_GPU) else [not LLM_CPU]
         logf = HOME / "logs" / "llama-judge.log"
         logf.parent.mkdir(parents=True, exist_ok=True)
-        LLM_OWN["proc"] = subprocess.Popen(args, stdout=open(logf, "w", encoding="utf-8", errors="replace"),
-                                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        for _ in range(240):
-            if await asyncio.to_thread(_http_ok, url):
+        if logf.exists() and logf.stat().st_size > 20_000_000:   # keep the history (appended), but bounded
+            logf.replace(logf.with_suffix(".old.log"))
+        for i_att, enc_gpu in enumerate(attempts):
+            args = [srv, "-m", model, "--alias", LLM_ALIAS, "--host", LLM_CFG["host"], "--port",
+                    str(LLM_CFG["port"]), "-c", str(LLM_CFG["ctx"]), "-ngl", str(LLM_CFG["gpu_layers"]), "--jinja",
+                    "-np", "1", "--no-webui", *[str(a) for a in LLM_CFG.get("extra_args") or []]]
+            if LLM_CPU:
+                args += ["-t", str(LLM_CFG.get("threads") or 8)]
+            if has_mmproj:
+                args += ["--mmproj", LLM_CFG["mmproj"]] + ([] if enc_gpu else ["--no-mmproj-offload"])
+                if LLM_IMAGE_MIN_TOKENS > 0:
+                    args += ["--image-min-tokens", str(LLM_IMAGE_MIN_TOKENS)]
+            fh = open(logf, "a", encoding="utf-8", errors="replace")
+            fh.write(f"\n===== {now_iso()} start (vision encoder on {'GPU' if enc_gpu else 'CPU'}) =====\n")
+            fh.flush()
+            LLM_OWN["proc"] = subprocess.Popen(args, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            for _ in range(240):
+                if await asyncio.to_thread(_http_ok, url):
+                    break
+                if LLM_OWN["proc"].poll() is not None:
+                    break
+                await asyncio.sleep(1)
+            else:
+                _kill(LLM_OWN["proc"].pid)
+                raise RuntimeError(f"llama-server didn't load within 4 minutes (see {logf})")
+            if LLM_OWN["proc"].poll() is None:
                 break
-            if LLM_OWN["proc"].poll() is not None:
-                raise RuntimeError(f"llama-server exited while loading (see {logf})")
-            await asyncio.sleep(1)
-        else:
-            raise RuntimeError(f"llama-server didn't load within 4 minutes (see {logf})")
+            if i_att < len(attempts) - 1:
+                notes.append("the vision encoder didn't fit on the GPU; judged with the CPU encoder (slower)")
+                continue
+            raise RuntimeError(f"llama-server exited while loading (see {logf})")
     if not await asyncio.to_thread(_llm_vision, url):
         notes.append("the local model has no vision projector: candidates were not judged by sight")
     return url
@@ -4357,15 +4443,24 @@ def _json_from(text: str) -> dict:
     return json.loads(t[a:z + 1] if a >= 0 else t)
 
 
-async def _llm_json(url: str, system: str, content, schema: dict, max_tokens: int = 1500) -> dict:
+async def _llm_json(url: str, system: str, content, schema: dict, max_tokens: int = 1500,
+                    temperature: float = 0.4) -> dict:
     body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
             "response_format": {"type": "json_object", "schema": schema},
-            "chat_template_kwargs": {"enable_thinking": False},
-            "temperature": 0.4, "top_p": 0.9, "max_tokens": max_tokens}
+            "chat_template_kwargs": {"enable_thinking": False}, "cache_prompt": True,
+            "temperature": temperature, "top_p": 0.9, "max_tokens": max_tokens}
     last = None
     async with httpx.AsyncClient(timeout=600) as c:
-        for _ in range(2):
-            r = await c.post(url + "/v1/chat/completions", json=body)
+        for attempt in range(2):
+            if attempt:   # a deterministic (temperature 0) retry would give the same broken answer
+                body["temperature"] = max(0.3, temperature)
+            try:
+                r = await c.post(url + "/v1/chat/completions", json=body)
+            except httpx.TransportError:
+                # our server keeps its vision encoder on the GPU, so a render started by another session stops
+                # it (_backend_ready -> _llama_pause_sync): start it again and ask once more
+                url = await _llm_acquire([])
+                r = await c.post(url + "/v1/chat/completions", json=body)
             if r.status_code != 200:
                 raise RuntimeError(f"local LLM error {r.status_code}: {r.text[:400]}")
             try:
@@ -4408,18 +4503,22 @@ PLAN_SYSTEM = (
     "Pick a pose preset for the main character (the closest one; 'none' when there is no character, several "
     "characters, or a face close-up). Answer with JSON only."
 )
+# The judge looks at ONE candidate per call, at full size: a small vision model compared six 512 px thumbnails in
+# one call poorly (it can't see hands or a second hilt at that size, and favours positions in the list). The shared
+# start of every call (instructions, request, reference image) is the same, so llama.cpp reuses it from its cache.
 JUDGE_SYSTEM = (
-    "You are a strict art director judging candidate images for one request. The request is the authority: where "
+    "You are a strict art director checking ONE candidate image for a request. The request is the authority: where "
     "it differs from a guide entry (e.g. it has a sword drawn that the guide describes as sheathed), what the "
-    "request asks is correct and is never a problem. Compare every candidate on, in "
-    "order: 1) the checklist (every 'must show' present, no 'must NOT show'); 2) every specific element of the "
-    "request present and correct (count them); 3) consistency with the reference image(s): face, hair, outfit, "
-    "colours, art style; 4) anatomy: hands, fingers, faces, eyes, limbs; 5) artifacts: duplicated or fused objects, "
-    "broken or bent blades, cropped heads or feet; any signature, watermark, logo or lettering counts as an artifact and makes that candidate not acceptable; 6) appeal of pose and silhouette. List concrete "
-    "problems you can see before scoring. Score 0-10. 'acceptable' is true only when the best candidate has no "
-    "checklist failure and no obvious anatomy or artifact problem. 'note' is ONE short sentence (at most 25 words) "
-    "about the chosen candidate only: what is good and anything it still misses. Answer with JSON only."
+    "request asks is correct and is never a problem. Check, in order: checklist_ok = every 'must show' present and "
+    "no 'must NOT show'; request_ok = every specific element of the request present and correct; "
+    "matches_reference = same face, hair, outfit, colours and art style as the reference image; anatomy_ok = hands, "
+    "fingers, feet, faces, eyes and limbs are correct, none extra, missing or detached; no_artifacts = no duplicated "
+    "or fused objects, no second weapon, no broken or bent blade, no cropped head or feet, no signature, watermark, "
+    "logo or lettering. First write 'problems': the visible problems in a few words ('' when none). Then set each "
+    "check: false only when one of those problems breaks it, true otherwise. score 0-10: overall quality and "
+    "appeal of pose and silhouette, after the checks. Answer with JSON only."
 )
+JUDGE_CHECKS = ("checklist_ok", "request_ok", "matches_reference", "anatomy_ok", "no_artifacts")
 
 
 def _planner_entry(e: dict) -> str:
@@ -4457,12 +4556,46 @@ def _plan_schema(presets: list[str], entry_names: list[str]) -> dict:
     return s
 
 
+# 'problems' comes first: the model writes what it sees, then the checks follow from it (with the checks first it
+# set every one to false on 6 of 6 candidates in a test)
 JUDGE_SCHEMA = {"type": "object", "properties": {
-    "candidates": {"type": "array", "items": {"type": "object", "properties": {
-        "number": {"type": "integer"}, "problems": {"type": "string"}, "score": {"type": "integer"}},
-        "required": ["number", "problems", "score"]}},
-    "best": {"type": "integer"}, "acceptable": {"type": "boolean"}, "note": {"type": "string"}},
-    "required": ["candidates", "best", "acceptable", "note"]}
+    "problems": {"type": "string", "maxLength": 160},
+    **{k: {"type": "boolean"} for k in JUDGE_CHECKS},
+    "score": {"type": "integer", "minimum": 0, "maximum": 10}},
+    "required": ["problems", *JUDGE_CHECKS, "score"]}
+
+
+def _judge_checklist(lines: list[str], plan: dict) -> list[str]:
+    """The guide's checklist as the judge should apply it: with a drawn sword in the request, drop the guide's
+    'sheathed' / 'scabbard' clauses (a small judge otherwise fails every candidate on them, despite being told that
+    the request wins)."""
+    if not plan.get("sword"):
+        return list(lines)
+    out = []
+    for ln in lines:
+        ln = re.sub(r";\s*[^;.]*\b(?:sheath|scabbard)[^;.]*", "", ln, flags=re.I)
+        out.append(re.sub(r"(Must show\s+)[^;.]*\b(?:sheath|scabbard)[^;.]*;\s*", r"\1", ln, flags=re.I))
+    return out
+
+
+def _judge_rank(v: dict) -> float:
+    """One number to rank judged candidates: the score, minus 3 for each failed check (the checks matter most)."""
+    return float(v.get("score") or 0) - 3 * sum(1 for k in JUDGE_CHECKS if v.get(k) is False)
+
+
+def _judge_clean(v: dict) -> bool:
+    return all(v.get(k) is not False for k in JUDGE_CHECKS)
+
+
+def _judge_note(n: int, v: dict) -> str:
+    failed = [k.replace("_ok", "").replace("no_", "").replace("_", " ") for k in JUDGE_CHECKS if v.get(k) is False]
+    bits = [f"score {v.get('score', 0)}/10"]
+    if failed:
+        bits.append("failed: " + ", ".join(failed))
+    if (v.get("problems") or "").strip():
+        bits.append(_short(v["problems"], 140))
+    return f"candidate {n}: " + "; ".join(bits) if (failed or v.get("problems")) else \
+        f"candidate {n}: passes every check ({bits[0]})"
 
 
 # Inspection: a small vision model misses small mistakes when it looks at a whole picture, and it can't count
@@ -4949,7 +5082,8 @@ async def _sheet_round(st: dict, notes: list, t_all: float) -> str:
 @tool
 async def make_image(request: str = "", project: str = "", entries: list[str] | None = None,
                      aspect: str = "portrait", seed: int = -1, candidates: int = 0, rounds: int = 0,
-                     judge: str = "local", retry_of: str = "", feedback: str = "") -> str:
+                     judge: str = "local", retry_of: str = "", feedback: str = "",
+                     ctx: Context | None = None) -> str:
     """LOCAL MODE: make one image end to end on local models and return only text (no images reach Claude).
     A llama.cpp model writes the prompt and chooses the mannequin pose, ComfyUI renders the candidates, the same
     model judges them by sight and the best one is picked (as pick_candidate does), so approve_image /
@@ -4972,6 +5106,14 @@ async def make_image(request: str = "", project: str = "", entries: list[str] | 
     "llm" settings in
     ~/.local-imagen/config.json, or a running llama-server with a vision projector.
     """
+    return await _with_progress(ctx, _make_image_body(request, project, entries, aspect, seed, candidates,
+                                                       rounds, judge, retry_of, feedback))
+
+
+async def _make_image_body(request: str = "", project: str = "", entries: list[str] | None = None,
+                           aspect: str = "portrait", seed: int = -1, candidates: int = 0, rounds: int = 0,
+                           judge: str = "local", retry_of: str = "", feedback: str = "") -> str:
+    """Body of make_image (the tool wraps it with progress updates)."""
     t_all = time.monotonic()
     if judge not in ("local", "sheet"):
         raise ValueError("judge must be 'local' or 'sheet'")
@@ -5039,7 +5181,9 @@ async def make_image(request: str = "", project: str = "", entries: list[str] | 
                        "hand goes when the request says so, e.g. 'held low behind him' = 'low behind'; else "
                        "'preset')"
                      + (", entries." if pool else "."))
+        _step("starting the local LLM")
         url = await _llm_acquire(notes)
+        _step("planning the prompt and pose")
         plan = await _llm_json(url, PLAN_SYSTEM, plan_text, _plan_schema(list(presets), pool))
         if re.search(r"\b(sword|blade|katana|longsword)\b", request, re.I) and not re.search(
                 r"sheath|scabbard", request, re.I):
@@ -5082,6 +5226,7 @@ async def make_image(request: str = "", project: str = "", entries: list[str] | 
             if paused and rnd == 1:
                 notes.append("paused " + ", ".join(paused) + " while rendering (restarted afterwards)")
             if rnd == 1 and speed != "fastest" and plan.get("pose") not in (None, "none") and n_chars <= 1:
+                _step("posing the mannequin")
                 try:
                     pose_path, pose_text = await _render_readable_pose(_pose_args(plan, presets), aspect, notes)
                 except Exception as e:  # noqa: BLE001
@@ -5090,6 +5235,7 @@ async def make_image(request: str = "", project: str = "", entries: list[str] | 
                        aspect=aspect, seed=seed if seed < 0 else seed + (rnd - 1) * 10,
                        candidates=candidates or LOCAL_CANDIDATES,
                        pose=pose_path or ("none" if speed != "fastest" else ""))
+            _step(f"round {rnd}: rendering {gen['candidates']} candidates")
             head = (await generate_image(**gen))[0]
             rid = S["last_request"]
             req = S["requests"][rid]
@@ -5101,6 +5247,7 @@ async def make_image(request: str = "", project: str = "", entries: list[str] | 
                     break
                 _close_request(rid, True)
                 gen["seed"] = random.randrange(2**31)
+                _step(f"round {rnd}: re-rendering (no candidate followed the pose)")
                 head = (await generate_image(**gen))[0]
                 rid = S["last_request"]
                 req = S["requests"][rid]
@@ -5111,44 +5258,53 @@ async def make_image(request: str = "", project: str = "", entries: list[str] | 
                 pose_missed = True
             if not LLM_CPU:
                 await asyncio.to_thread(_comfy_free_sync)
-            # judge
+            # judge: one candidate per call, at full size (the shared prefix is cached), best pose match first;
+            # a clean candidate with a high score ends the round early
+            _step(f"round {rnd}: starting the judge")
             url = await _llm_acquire(notes)
-            content = [{"type": "text", "text": (
+            checklist = _judge_checklist(req.get("checklist") or [], plan)
+            prefix = [{"type": "text", "text": (
                 f"Request: {request}\nScene prompt used: {prompt}\n"
-                + ("Checklist:\n" + "\n".join(f"- {c}" for c in req.get("checklist") or []) + "\n"
-                   if req.get("checklist") else "")
+                + ("Checklist:\n" + "\n".join(f"- {c}" for c in checklist) + "\n" if checklist else "")
                 + ("Guide entries:\n" + "\n".join(judge_lines[:8]) + "\n" if judge_lines else "")
                 + ("Exactly one sword, drawn and held in the hand, is correct here; a second sword or a hilt "
-                   "still in the scabbard is a mistake.\n" if plan.get("one_sword") else "")
-                + f"There are {len(pool)} candidates.")}]
+                   "still in the scabbard is a mistake.\n" if plan.get("one_sword") else ""))}]
             for e in chars_ref[:2]:
-                content += [{"type": "text", "text": f"Reference image of {e['name']} (match its look):"},
-                            {"type": "image_url", "image_url": {"url": _data_url(e['_dir'] / _primary_ref(e)['file'], 384)}}]
-            for cnd in pool:
-                content += [{"type": "text", "text": f"Candidate {cnd['number']}:"},
-                            {"type": "image_url", "image_url": {"url": _data_url(CAND / rid / cnd['file'])}}]
-            if await asyncio.to_thread(_llm_vision, url):
-                verdict = await _llm_json(url, JUDGE_SYSTEM, content, JUDGE_SCHEMA, 1500)
-            else:
-                verdict = {"candidates": [], "best": pool[0]["number"], "acceptable": True,
-                           "note": "not judged (the local model has no vision projector)"}
+                prefix += [{"type": "text", "text": f"Reference image of {e['name']} (match its look):"},
+                           {"type": "image_url",
+                            "image_url": {"url": _data_url(e['_dir'] / _primary_ref(e)['file'], JUDGE_SIZE)}}]
+            pool.sort(key=lambda c: (c.get("pose_check") or {}).get("worst") or 0)
             nums = [c["number"] for c in pool]
-            scores = {c.get("number"): c for c in verdict.get("candidates") or [] if c.get("number") in nums}
-            best = verdict.get("best") if verdict.get("best") in nums else (
-                max(scores, key=lambda n: scores[n].get("score", 0)) if scores else nums[0])
-            acceptable = bool(verdict.get("acceptable"))
-            note = verdict.get("note", "")
+            scores: dict[int, dict] = {}
+            if await asyncio.to_thread(_llm_vision, url):
+                for i, cnd in enumerate(pool, 1):
+                    _step(f"round {rnd}: judging candidate {cnd['number']} ({i}/{len(pool)})")
+                    v = await _llm_json(url, JUDGE_SYSTEM, prefix + [
+                        {"type": "text", "text": "The candidate to check:"},
+                        {"type": "image_url", "image_url": {"url": _data_url(CAND / rid / cnd['file'], JUDGE_SIZE)}}],
+                        JUDGE_SCHEMA, 300, temperature=0.0)
+                    scores[cnd["number"]] = v
+                    if _judge_clean(v) and (v.get("score") or 0) >= JUDGE_GOOD:
+                        if i < len(pool):
+                            notes.append(f"round {rnd}: stopped judging after {i} of {len(pool)} candidates "
+                                         f"(candidate {cnd['number']} passed every check)")
+                        break
+                best = max(scores, key=lambda n: _judge_rank(scores[n]))
+                acceptable = _judge_clean(scores[best]) and (scores[best].get("score") or 0) >= 6
+                note = _judge_note(best, scores[best])
+            else:
+                best, acceptable, note = nums[0], True, "not judged (the local model has no vision projector)"
             if pose_missed:
                 acceptable = False
                 note = f"no candidate followed the mannequin pose after {rerolls + 1} tries (closest kept). {note}"
-            problems = "; ".join(f"{n}: {c.get('problems', '')}" for n, c in scores.items())
+            problems = "; ".join(f"{n}: {c.get('problems') or 'no visible problem'}" for n, c in scores.items())
             # the overall judge misses small mistakes (a third foot, a cape tip that becomes a hand, a second
             # hilt): inspect the best-ranked candidates zoomed in, until one passes
             inspected = []
             if LOCAL_INSPECT and await asyncio.to_thread(_llm_vision, url):
-                order = [best] + sorted((n for n in nums if n != best),
-                                        key=lambda n: -(scores.get(n) or {}).get("score", 0))
+                order = [best] + sorted((n for n in scores if n != best), key=lambda n: -_judge_rank(scores[n]))
                 for n in order[:LOCAL_INSPECT_MAX]:
+                    _step(f"round {rnd}: zoomed check of candidate {n}")
                     cnd = next(c for c in req["candidates"] if c["number"] == n)
                     insp = await _inspect(url, CAND / rid / cnd["file"], swords)
                     inspected.append((n, insp))
@@ -5167,6 +5323,7 @@ async def make_image(request: str = "", project: str = "", entries: list[str] | 
                           "inspected": [n for n, _ in inspected], "pose_check": (pc or {}).get("text")})
             if tried[-1]["acceptable"] or rnd == rounds:
                 break
+            _step(f"round {rnd}: rewriting the prompt")
             fix = await _llm_json(url, PLAN_SYSTEM, (
                 f"Request: {request}\nThe prompt you wrote: {prompt}\nThe judge found these problems in every "
                 f"candidate: {tried[-1]['problems']}\nRewrite the scene prompt so the next images avoid them (be "
@@ -5178,7 +5335,9 @@ async def make_image(request: str = "", project: str = "", entries: list[str] | 
             if t is not win:
                 _close_request(t["rid"], True)
         _save_session()
+        _step("saving the pick")
         await pick_candidate(win["rid"], win["best"], "local judge: " + _short(win["note"], 280))
+        timings = _timings()
     finally:
         fl.release()
         try:  # leave the GPU as we found it: stop our server, restart what we paused
@@ -5208,6 +5367,7 @@ async def make_image(request: str = "", project: str = "", entries: list[str] | 
             + (f"check: {check}\n" if check else "")
             + f"note: {_short(win['note']) or 'picked by the local judge'}{status}; {pose_note}; {len(tried)} round(s), "
             f"{time.monotonic() - t_all:.0f} s" + (f"; {'; '.join(notes)}" if notes else "")
+            + (f"\ntimings: {timings}" if timings else "")
             + "\nShow it with SendUserFile (don't open the full image); the check copy is a small version if you "
               "need a look. finalize_image makes the full-quality final; approve_image when the user likes it, "
               "discard_image if not.")

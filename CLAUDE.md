@@ -155,9 +155,16 @@ Anchor points (mannequin joints in render pixels, mapped into the scene):
   model often drops it. Heads come from the entry's description (`"7 heads"`), default 7.
 - **Render:** `render_pose` (unless the speed is `fastest` or there are several characters), then
   `generate_image`, so prompts, references and the depth model are exactly the Claude-judged ones.
-- **Judge:** the model sees the candidates at 512 px plus up to 2 character references, with the full entry
-  text and checklist, and returns per-candidate problems, scores, the best one and `acceptable`.
-  Signatures and lettering make a candidate unacceptable.
+- **Judge (v1.10.0):** one call per candidate at `judge_size` (896 px) with `--image-min-tokens 1024`, best pose
+  match first. Every call starts with the same prefix (request, scene prompt, checklist, up to 2 character
+  references), which llama.cpp reuses from its prompt cache. JUDGE_SCHEMA: `problems` first (with the yes/no
+  checks first the 9B model set all of them to false), then `checklist_ok`, `request_ok`, `matches_reference`,
+  `anatomy_ok`, `no_artifacts`, `score`; temperature 0. Rank = score - 3 per failed check; acceptable = all
+  checks pass and score >= 6. A clean candidate with score >= `judge_good` (8) stops the round. With a drawn sword,
+  `_judge_checklist` drops the guide's sheathed/scabbard clauses (otherwise every candidate failed them).
+  Before, the model saw all candidates at 512 px in one call: it couldn't see small mistakes, and on the CPU encoder
+  it took ~9 min for 6 candidates. Measured on 6 candidates: 140 s with the encoder on the GPU (about 20 s each),
+  360 s when it fell back to the CPU; it picked the same candidate as the old judge.
 - **Retry:** if nothing is acceptable, the planner rewrites the prompt from the problems and a new request
   renders (`local_rounds`, default 2). The best request wins; the others are closed. `pick_candidate` stores the
   winner.
@@ -183,15 +190,21 @@ Anchor points (mannequin joints in render pixels, mapped into the scene):
   with the same prompt (`pose_rerolls`, 2), then the closest two are judged and the result is marked not
   acceptable. When the request draws a sword the guide describes as sheathed, `ONE_SWORD_TEXT` is appended to
   the prompt (FLUX otherwise often draws a drawn sword plus a hilt in the scabbard).
-- **Inspection (`local_inspect`, off by default, warning only):** after judging, the best-ranked candidates
+- **Inspection (`local_inspect`, on by default with `mmproj_gpu`, reorders only):** after judging, the best-ranked candidates
   (up to 2) are checked zoomed in: one call per quarter ("anything wrong here?") plus one whole-picture call
   that lists sword hilts and the scabbard size. Score = flagged quarters + 2 for extra hilts + 1 for a long
   scabbard; below 2 passes. Measured twice on one known-bad image and five approved ones: the bad image scored
   highest both times (2 and 6), but 1-3 good images also reached 2 or more. A "verify this claim" second pass
   rejected the real mistakes too. That's why it never rejects, and why the **Local + Claude check** mode exists:
   Claude looking at one 512 px copy costs about 500 tokens and catches these reliably.
-- **GPU:** `llm.gpu_layers` 0 (default) runs the LLM on the CPU (`-ngl 0 --no-mmproj-offload`), so ComfyUI keeps
-  FLUX loaded. With `gpu_layers` above 0, the LLM and ComfyUI swap (`/free`, then the LLM restarts). Every
+- **GPU:** `llm.gpu_layers` 0 (default) runs the LLM on the CPU, so ComfyUI keeps FLUX loaded. With
+  `llm.mmproj_gpu` (default) only the vision encoder goes on the GPU; `_on_gpu` then counts the server as a GPU
+  user, so it is stopped before every render and started again to judge (about 7 s). If it can't load there (no
+  room), `_llm_acquire` starts it with `--no-mmproj-offload`. `_llm_json` restarts it once if another session's
+  render stopped it mid-call. The judge log is appended (`logs/llama-judge.log`, rotated at 20 MB).
+- **Progress:** the `make_image` tool wraps `_make_image_body` in `_with_progress`: `_step()` names the phase,
+  a heartbeat sends `report_progress` every 20 s (the client aborts a call silent for 30 min), and the phase
+  timings go into the result (`timings:`) and the server log. With `gpu_layers` above 0, the LLM and ComfyUI swap (`/free`, then the LLM restarts). Every
   llama-server on the GPU is paused before rendering (command line saved in `backend.json`
   `paused_llama`) and restarted afterwards, also by `stop_backend`. Servers started by the plugin carry
   `--alias local-imagen-judge` and are only stopped, never restored.
@@ -352,7 +365,9 @@ Anchor points (mannequin joints in render pixels, mapped into the scene):
 
 ## 7. Status and open ideas
 
-- v1.9.0 (not committed): `fix_image` corrected regeneration; `generate_image` saves `pose_recipe` with every
+- v1.10.0: faster, sharper local judge (vision encoder on the GPU, one candidate per call at 896 px,
+  short structured verdicts, early stop), progress updates and step timings in `make_image`.
+- v1.9.0: `fix_image` corrected regeneration; `generate_image` saves `pose_recipe` with every
   request so pictures can be redrawn later.
 
 - v1.8.0: the pose check and pose gate, the "Local + Claude check" mode, the experimental local inspection, the

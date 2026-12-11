@@ -81,6 +81,11 @@ on the CPU next to ComfyUI, so FLUX stays loaded on the GPU and nothing is swapp
 16-core CPU, planning takes about 15 s and judging 3 candidates about 40-50 s. With `gpu_layers` above 0 the LLM
 and ComfyUI take turns on the GPU instead; that only pays off when ComfyUI reloads FLUX quickly.
 
+Only the small vision encoder (`mmproj`, about 0.9 GB) goes on the GPU by default (`mmproj_gpu: true`); the language
+model stays on the CPU. The judge checks each candidate on its own at full size (about 20 s each on that laptop,
+about 60 s each when the encoder has to fall back to the CPU) and stops early when one passes every check with a
+high score. `make_image` sends progress updates while it runs, so long runs don't hit the client's tool timeout.
+
 A small local judge catches clear failures (a missing element, a broken checklist item, gross anatomy problems,
 signatures) but is less reliable than Claude on fine details such as fingers or the exact grip on a sword. Use
 **Local + Claude check** when those matter. Edits from marks and the pose simulator always use Claude as judge.
@@ -105,9 +110,9 @@ picker; `make_image` only lets matching candidates reach its judge and renders n
 when none matches. In tests on one running pose, about half of the candidates matched; the rejected ones had
 the sword sheathed instead of in hand, a second sword, or a different stance.
 
-`local_inspect: true` turns on an experimental local check: the model looks at each zoomed quarter of the best
-candidates and lists sword hilts. In tests it flagged a known-bad image, but also 1-3 of 5 good ones, so it only
-adds a warning to the note and adds about a minute per inspected candidate.
+`local_inspect` (on by default when the vision encoder runs on the GPU) is a local check: the model looks at
+each zoomed quarter of the best candidates and lists sword hilts. In tests it flagged a known-bad image, but also
+1-3 of 5 good ones, so it only reorders candidates and adds a warning to the note (about 40-70 s a candidate).
 
 Other llama.cpp servers that hold the GPU (for example a local assistant) are paused while ComfyUI renders and
 restarted with the same command line afterwards, the same way Ollama models are unloaded and reloaded.
@@ -281,9 +286,11 @@ installed on your computer.
 | `model` | FLUX.2 klein 4B files | override the `unet` / `text_encoder` / `vae` file names |
 | `blender_path` | unset | a Blender on this computer for `render_pose` (set by `setup_blender(path=...)`); unset = Docker image |
 | `blender_image` | `local/imagen-blender:latest` | the Blender Docker image |
-| `llm` | unset | local mode: `server`, `model`, `mmproj` (paths), `port` (8093), `ctx` (8192), `gpu_layers` (0 = CPU), `threads` (8), `extra_args`, or `url` of a llama-server you run yourself |
+| `llm` | unset | local mode: `server`, `model`, `mmproj` (paths), `port` (8093), `ctx` (8192), `gpu_layers` (0 = CPU), `threads` (8), `mmproj_gpu` (true: vision encoder on the GPU), `image_min_tokens` (1024), `extra_args`, or `url` of a llama-server you run yourself |
+| `judge_size` | `896` | local mode: long side, in pixels, of each candidate the judge sees |
+| `judge_good` | `8` | local mode: a candidate that passes every check with this score ends the judging early |
 | `local_rounds` | `2` | local mode: judge rounds before settling for the best candidate so far |
-| `local_inspect` | `false` | local mode: experimental zoomed check for drawing mistakes (warning only) |
+| `local_inspect` | `true` with `mmproj_gpu` | local mode: zoomed check for drawing mistakes (reorders, never rejects) |
 | `pose_tolerance` | `0.5` | pose check: how far (in torso lengths) a limb may be from the mannequin's |
 | `pose_rerolls` | `2` | local mode: re-renders with new seeds when no candidate follows the mannequin |
 | `local_candidates` | `6` | local mode: candidates per round |
