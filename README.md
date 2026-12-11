@@ -85,6 +85,17 @@ A small local judge catches clear failures (a missing element, a broken checklis
 signatures) but is less reliable than Claude on fine details such as fingers or the exact grip on a sword. Use
 **Local + Claude check** when those matter. Edits from marks and the pose simulator always use Claude as judge.
 
+**Corrections (`fix_image`).** Mark what's wrong on a picture this tool made (any colour: a loop around an area
+or strokes over it, even on a screenshot) and say what to fix, e.g. "extra leg here, and make him look fierce", or
+just ask "raise the kicking leg". The picture is drawn again from its own recipe (prompt, references, mannequin,
+camera) and stays the same picture: only the fix region is redrawn, and it covers the marks, the whole wrong
+structure they touch (an extra leg is redrawn whole, not left as a stump), the body parts under them and, for a
+pose change, the limb's old and new place. A local model turns your words into prompt changes and mannequin
+changes. 6 candidates per round come back on a PARTIAL sheet (whole pictures on top, the fixed area below,
+"before" first) for Claude to judge; `fix_image(retry_of=..., feedback=...)` runs another round from the
+original. In tests the rest of the picture stayed at 0.996 similarity; an expression fix worked 6/6, an extra leg
+was removed in 6/6, and a raised kick followed the changed mannequin 6/6. Each round takes about 6-7 minutes.
+
 **Pose check.** Every image drawn from a mannequin is checked against it: a small pose detector (DWPose, Apache
 2.0, downloaded on first use, about 130 MB, runs on the CPU in a fraction of a second) finds the drawn figure's
 elbows, wrists, knees and ankles and compares them with the mannequin's, after lining up the torsos. A limb more

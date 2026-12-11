@@ -1378,6 +1378,15 @@ mcp = MCPServer(
         "says Blender isn't set up, call setup_blender() (builds a small Docker image from the official Blender "
         "build) or, without Docker, setup_blender(path=<installed blender>); blender_status shows the state. When "
         "the user wants to keep a pose, render_pose(..., save_to='<name>') saves it as a guide pose entry.\n\n"
+        "CORRECTIONS IN THE LOCAL MODES. When the user attaches a picture this tool made with parts marked or "
+        "highlighted (any colour, a loop or strokes) and says what is wrong, or asks for a change to a picture "
+        "(e.g. 'raise the kicking leg', 'make him fierce'), call fix_image(image='latest' or the request id, "
+        "instructions=<their words>) yourself: the picture is drawn again as close as possible to the original "
+        "with the problems fixed (same recipe and camera; only the fix region is redrawn, guided by the adjusted "
+        "mannequin). Open the PARTIAL sheet it returns ('before' first; top row whole pictures, bottom row the "
+        "fixed area), say it is PARTIAL, judge whether every note is fixed, the rest is the same picture and no new "
+        "mistake appeared; then pick_candidate + finalize_image and show the FINAL image, or fix_image(retry_of="
+        "<request id>, feedback=<what is still wrong>). In the 'Claude as judge' mode use the edit flow below.\n\n"
         "EDITS FROM RED MARKS. When the user attaches an image with red marks (drawn with the Claude app's pen) "
         "and asks for changes, edit only the marked areas, never draw a new image: call find_marks('latest') to "
         "see the numbered marks and the original each is on, then delegate to the image-picker with the project, "
@@ -1978,7 +1987,18 @@ async def generate_image(prompt: str, entries: list[str] | None = None, project:
                      f"{POSE_TOL:g} = off): " + "; ".join(f"{cd['number']}: {cd['pose_check']['text']}"
                                                           for cd in cands if cd.get("pose_check"))
                      + ". Prefer candidates whose pose matches.")
+    pose_recipe = None
+    if pose.strip():   # keep how the mannequin was made, so fix_image can redraw this picture later
+        try:
+            pp = Path(_pose_ref(pose)["path"])
+            pj = _load(pp.with_suffix(".json"), {})
+            if pj.get("spec"):
+                pose_recipe = {"path": str(pp), "spec": pj["spec"], "camera_settings": pj.get("camera_settings"),
+                               "figure": pj.get("figure")}
+        except Exception as e:  # noqa: BLE001
+            log("pose recipe not saved:", e)
     meta = {"request_id": rid, "created": now_iso(), "project": plan["project"], "prompt": prompt,
+            "pose_recipe": pose_recipe,
             "full_prompt": plan["text"], "entries": plan["entries"], "checklist": plan["checklist"],
             "width": w, "height": h, "steps": steps, "model": MODEL, "speed": speed,
             "pose_mode": pose_mode if pose else None,
@@ -5191,6 +5211,499 @@ async def make_image(request: str = "", project: str = "", entries: list[str] | 
             + "\nShow it with SendUserFile (don't open the full image); the check copy is a small version if you "
               "need a look. finalize_image makes the full-quality final; approve_image when the user likes it, "
               "discard_image if not.")
+
+
+# ---------------------------------------------------------------- corrected regeneration (fix_image)
+# The user marks what is wrong on a picture (any colour, any tool) and says what to fix. The picture is drawn again
+# from the same recipe (prompt, references, mannequin, camera), anchored on the original: a strength map keeps
+# everything outside the fix as it is, while the fix region (the marks, the whole wrong structure they touch, the
+# body parts under them and, for pose fixes, the limb's old and new place) is drawn from scratch with the corrected
+# prompt and the (adjusted) mannequin's depth map. Tested on three faults: a calm face made fierce (6/6 fixed, the
+# rest 0.997 SSIM), an extra leg removed (3/6 clean once the region covered the whole extra leg) and a kick raised
+# with a changed mannequin (6/6 followed it).
+FIX_SYSTEM = (
+    "You turn an art director's correction notes into changes for an image generator. The picture is drawn again "
+    "from its old scene prompt and a posed mannequin; only the marked areas change. Keep everything that isn't "
+    "asked to change. scene_prompt: the old scene prompt rewritten with the corrections, concrete and visual "
+    "(e.g. 'deeply furrowed brows, gritted teeth' for 'make him look fierce'; for something to remove, say what "
+    "is there instead, e.g. 'only sky and the waving scarf above the kicking leg'); never describe limbs or the "
+    "body position (the server adds the exact pose). pose_changes: only when a note asks a body part to move or "
+    "bend differently. Answer with JSON only."
+)
+POSE_CHANGE_WORDS = ["raise", "lower", "more forward", "more back", "further out", "closer in", "bend more",
+                     "straighten", "head up", "head down", "head turn left", "head turn right"]
+FIX_SCHEMA = {"type": "object", "properties": {
+    "scene_prompt": {"type": "string"},
+    "pose_changes": {"type": "array", "items": {"type": "object", "properties": {
+        "limb": {"type": "string", "enum": ["left_arm", "right_arm", "left_leg", "right_leg", "head"]},
+        "change": {"type": "string", "enum": POSE_CHANGE_WORDS}}, "required": ["limb", "change"]}}},
+    "required": ["scene_prompt", "pose_changes"]}
+LIMB_FOR_PART = {"left_upper_arm": "left_arm", "left_forearm": "left_arm", "left_hand": "left_arm",
+                 "right_upper_arm": "right_arm", "right_forearm": "right_arm", "right_hand": "right_arm",
+                 "left_thigh": "left_leg", "left_shin": "left_leg", "left_foot": "left_leg",
+                 "right_thigh": "right_leg", "right_shin": "right_leg", "right_foot": "right_leg"}
+FIXES_DIR = SDIR / "fixes"
+
+
+def _aim_dict(aim) -> dict:
+    if isinstance(aim, dict):
+        return {k: float(v) for k, v in aim.items() if isinstance(v, (int, float))}
+    out = {}
+    for w_ in str(aim or "").replace(" ", "-").split("-"):
+        if w_ in ("forward", "back", "up", "down", "out", "in", "across"):
+            out[w_] = 1.0
+    return out
+
+
+def _apply_pose_changes(spec: dict, changes: list[dict]) -> tuple[dict, list[str]]:
+    """Small, named adjustments to a mannequin spec (degrees and aim weights)."""
+    new = json.loads(json.dumps(spec))
+    done = []
+    for ch in changes or []:
+        limb, c = ch.get("limb"), ch.get("change")
+        if limb == "head":
+            hd = new.setdefault("head", {})
+            key, d = {"head up": ("nod", -15), "head down": ("nod", 15), "head turn left": ("turn", 25),
+                      "head turn right": ("turn", -25)}.get(c, (None, 0))
+            if key:
+                hd[key] = float(hd.get(key, 0) or 0) + d
+                done.append(f"head: {c}")
+            continue
+        if limb not in ("left_arm", "right_arm", "left_leg", "right_leg"):
+            continue
+        part = new.setdefault(limb, {})
+        aim = _aim_dict(part.get("aim"))
+        for k_, opp in (("up", "down"), ("forward", "back"), ("out", "in")):   # signed axes
+            if opp in aim:
+                aim[k_] = aim.get(k_, 0.0) - aim.pop(opp)
+        joint = "knee" if limb.endswith("leg") else "elbow"
+        if c in ("raise", "lower"):
+            aim["up"] = aim.get("up", 0.0) + (0.5 if c == "raise" else -0.5)
+        elif c in ("more forward", "more back"):
+            aim["forward"] = aim.get("forward", 0.0) + (0.5 if c == "more forward" else -0.5)
+        elif c in ("further out", "closer in"):
+            aim["out"] = aim.get("out", 0.0) + (0.5 if c == "further out" else -0.5)
+        elif c in ("bend more", "straighten"):
+            part[joint] = max(0.0, min(150.0, float(part.get(joint, 0) or 0) + (35 if c == "bend more" else -35)))
+        else:
+            continue
+        part["aim"] = {k_: round(v_, 2) for k_, v_ in aim.items() if abs(v_) > 1e-6} or {"down": 1}
+        done.append(f"{limb}: {c}")
+    return new, done
+
+
+def _label_parts(png: Path, info: dict):
+    import numpy as np
+    names = list(info["parts"])
+    cols = np.array([info["parts"][n] for n in names], float)
+    a = np.asarray(PILImage.open(png).convert("RGB"), float)
+    d = ((a[:, :, None, :] - cols[None, None]) ** 2).sum(-1)
+    lab = d.argmin(-1)
+    lab[d.min(-1) > 900] = -1
+    return lab, names
+
+
+def _find_marks_any(marked_path: Path) -> dict:
+    """The original a marked picture was made from, and the marks (any colour) in the original's pixels."""
+    import cv2
+    import numpy as np
+    marked = PILImage.open(marked_path).convert("RGB")
+    cands = [p for p in _edit_candidates() if _norm(p) != _norm(marked_path)]
+    for rid in S.get("requests", {}):
+        sel = SEL / f"{rid}.png"
+        if sel.exists() and sel not in cands:
+            cands.insert(0, sel)
+        cands += sorted((CAND / rid).glob("cand_*.png"))
+    zero = np.zeros((marked.height, marked.width), np.uint8)
+    found = _locate_sources(marked, zero, cands)
+    if not found:   # the image itself may be the original (no marks drawn)
+        return {"source": marked_path, "mask": None, "marks": []}
+    src = max(found, key=lambda f: (f["inliers"], -_source_rank(f["path"])))
+    orig = PILImage.open(src["path"]).convert("RGB")
+    w, h = orig.size
+    inv = cv2.invertAffineTransform(src["A"])
+    warped = cv2.warpAffine(np.asarray(marked), inv, (w, h), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+    valid = cv2.warpAffine(np.full((marked.height, marked.width), 255, np.uint8), inv, (w, h)) > 0
+    lab_o = cv2.cvtColor(np.asarray(orig), cv2.COLOR_RGB2LAB).astype(np.float32)
+    lab_m = cv2.cvtColor(warped, cv2.COLOR_RGB2LAB).astype(np.float32)
+    diff = np.linalg.norm(lab_o - lab_m, axis=2)
+    # pen strokes: big colour change, coloured (saturated) or very dark/bright, not just JPEG noise or resampling
+    sat = cv2.cvtColor(warped, cv2.COLOR_RGB2HSV)[:, :, 1]
+    pen = ((diff > 28) & ((sat > 90) | (diff > 60)) & valid).astype(np.uint8)
+    pen = cv2.morphologyEx(pen, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    if pen.sum() < 30:
+        return {"source": src["path"], "mask": None, "marks": []}
+    # a loop means "this area": fill closed strokes; an open stroke marks the pixels around it
+    filled = pen.copy()
+    cnts, _ = cv2.findContours(pen, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for cnt in cnts:
+        if cv2.contourArea(cv2.convexHull(cnt)) > 400:
+            cv2.drawContours(filled, [cv2.convexHull(cnt)], -1, 1, -1)
+    n, comp, stats, _ = cv2.connectedComponentsWithStats(filled)
+    marks = []
+    for i in range(1, n):
+        x, y, bw, bh, area = stats[i]
+        if area >= 60:
+            marks.append({"id": len(marks) + 1, "box": [int(x), int(y), int(x + bw), int(y + bh)], "label": i})
+    keep = np.isin(comp, [m["label"] for m in marks])
+    return {"source": src["path"], "mask": keep, "marks": marks, "comp": comp}
+
+
+def _recipe_of(src: Path) -> dict | None:
+    """How a picture was made: its request (this session) or the JSON saved next to an approved image."""
+    src = Path(src)
+    for rid, req in S.get("requests", {}).items():
+        if src.parent == SEL and src.stem.startswith(rid):
+            return req
+        if src.parent == CAND / rid:
+            return req
+    for js in (src.with_suffix(".json"), src.parent / "request.json"):
+        if js.exists():
+            d = _load(js, {})
+            if d.get("prompt"):
+                return d
+    return None
+
+
+def _recipe_pose(meta: dict) -> Path | None:
+    """The mannequin behind a picture: saved recipe, or the pose named in its references (this session)."""
+    pr = meta.get("pose_recipe") or {}
+    if pr.get("path") and Path(pr["path"]).exists():
+        return Path(pr["path"])
+    for r in meta.get("references") or []:
+        m = re.search(r"pose guide (\S+)|depth map (\S+)-depth", r.get("source", ""))
+        if m:
+            p = POSES / f"{m.group(1) or m.group(2)}.png"
+            if p.exists():
+                return p
+    if pr.get("spec"):   # re-render it from the saved recipe
+        return None
+    return None
+
+
+def _grow_into_extras(orig_rgb, body, seed_mask, tl: float):
+    """The whole wrong structure a mark touches: anything drawn outside the mannequin's silhouette that is
+    connected to the mark (an extra leg is redrawn whole, so no stump is left)."""
+    import cv2
+    import numpy as np
+    bgr = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2BGR)
+    sil = cv2.dilate(body.astype(np.uint8), cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (int(0.10 * tl) * 2 + 1,) * 2))
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    bg = cv2.cvtColor(cv2.medianBlur(bgr, 61), cv2.COLOR_BGR2LAB).astype(np.float32)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    lines = cv2.adaptiveThreshold(gray, 1, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 12)
+    stuff = ((np.linalg.norm(lab - bg, axis=2) > 12) | (lines > 0)).astype(np.uint8)
+    stuff = cv2.morphologyEx(stuff, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    cand = stuff & (1 - sil)
+    n, comp = cv2.connectedComponents(cand)
+    hit = set(np.unique(comp[seed_mask & (cand > 0)])) - {0}
+    return np.isin(comp, list(hit)) if hit else np.zeros_like(seed_mask)
+
+
+def _ssim_map(a, b):
+    import cv2
+    import numpy as np
+    a, b = [cv2.cvtColor(np.asarray(x.convert("RGB").resize((448, 576))), cv2.COLOR_RGB2GRAY).astype(float)
+            for x in (a, b)]
+    g = lambda z: cv2.GaussianBlur(z, (11, 11), 1.5)  # noqa: E731
+    ma, mb = g(a), g(b)
+    sa, sb, sab = g(a * a) - ma ** 2, g(b * b) - mb ** 2, g(a * b) - ma * mb
+    return ((2 * ma * mb + 6.5) * (2 * sab + 58.5)) / ((ma ** 2 + mb ** 2 + 6.5) * (sa + sb + 58.5))
+
+
+def _fix_sheet(rid: str, orig: Path, cands: list[dict], box, round_no: int) -> Path:
+    from PIL import ImageDraw, ImageFont
+    th = 300   # 7 columns x 2 rows at ~230 px wide: about 1,500 tokens to look at
+    o = PILImage.open(orig).convert("RGB")
+    W, H = o.size
+    pad = 0.15 * max(box[2] - box[0], box[3] - box[1])
+    cb = (max(0, int(box[0] - pad)), max(0, int(box[1] - pad)), min(W, int(box[2] + pad)), min(H, int(box[3] + pad)))
+    items = [("before", o)] + [(str(c["number"]), PILImage.open(CAND / rid / c["file"]).convert("RGB")) for c in cands]
+    tw = round(W * th / H)
+    col = tw
+    cw = col   # the fixed area is fitted into the same column (letterboxed), so the sheet stays narrow
+    ch = min(th, round((cb[3] - cb[1]) * cw / max(1, cb[2] - cb[0])))
+    head, gap = 34, 6
+    sheet = PILImage.new("RGB", (gap + len(items) * (col + gap), head + 2 * (th + gap) + gap), (245, 245, 245))
+    d = ImageDraw.Draw(sheet)
+    try:
+        big, small = ImageFont.load_default(size=24), ImageFont.load_default(size=18)
+    except TypeError:
+        big = small = ImageFont.load_default()
+    d.rectangle([0, 0, sheet.width, head], fill=(200, 60, 40))
+    d.text((10, 6), f"PARTIAL - fix round {round_no} - top: whole picture, bottom: the fixed area - not final",
+           fill="white", font=small)
+    for i, (lab, im) in enumerate(items):
+        x = gap + i * (col + gap)
+        sheet.paste(im.resize((tw, th), PILImage.LANCZOS), (x, head + gap))
+        cr = im.crop(cb)
+        if ch < th:
+            sheet.paste(cr.resize((cw, ch), PILImage.LANCZOS), (x, head + gap + th + gap + (th - ch) // 2))
+        else:
+            cw2 = round((cb[2] - cb[0]) * th / max(1, cb[3] - cb[1]))
+            sheet.paste(cr.resize((cw2, th), PILImage.LANCZOS), (x + (cw - cw2) // 2, head + gap + th + gap))
+        d.rectangle([x, head + gap, x + (88 if lab == "before" else 34), head + gap + 30], fill=(20, 20, 20))
+        d.text((x + 6, head + gap + 2), lab, fill="white", font=big)
+    FIXES_DIR.mkdir(parents=True, exist_ok=True)
+    out = FIXES_DIR / f"{rid}-partial.jpg"
+    sheet.save(out, "JPEG", quality=88)
+    return out
+
+
+@tool
+async def fix_image(image: str = "latest", instructions: str = "", project: str = "", candidates: int = 0,
+                    retry_of: str = "", feedback: str = "") -> str:
+    """Correct a picture by drawing it again, as close as possible to the original but with the problems fixed
+    (local mode; the main conversation calls it). The user marks what is wrong on the picture with any colour (a
+    loop around an area, or strokes over it) and says what to fix; an unmarked picture also works when the words say
+    where. The original is found by matching the marked image (also a screenshot), its recipe (prompt, references,
+    mannequin, camera) is reused, a local model turns the notes into prompt and pose changes, and the picture is
+    redrawn: unchanged outside the fix region, drawn from scratch inside it (the marks, the whole wrong structure
+    they touch, the body parts under them, and a moved limb's old and new place), guided by the (adjusted)
+    mannequin's depth map. Returns a contact sheet marked PARTIAL (whole pictures on top, the fixed area below,
+    'before' first) for Claude to judge, about 1,500 tokens. Then pick_candidate + finalize_image, or
+    fix_image(retry_of=<request id>, feedback=<what is still wrong>).
+
+    image: the marked picture's path, 'latest' (the newest image attached in chat) or a request id.
+    instructions: what is wrong and how it should be, in the user's words.
+    candidates: 0 = the local default (6)."""
+    import cv2
+    import numpy as np
+    t_all = time.monotonic()
+    notes: list[str] = []
+    st: dict
+    if retry_of:
+        st = dict((S.get("fix_plans") or {}).get(retry_of) or {})
+        if not st:
+            raise ValueError(f"no fix request '{retry_of}' in this session")
+        _open_for_request(st["project"] or "scratch")
+    else:
+        if not instructions.strip():
+            raise ValueError("instructions are required: what is wrong and how it should be")
+        mk = await asyncio.to_thread(_find_marks_any, _image_path(image))
+        src = Path(mk["source"])
+        meta = _recipe_of(src)
+        if not meta:
+            raise ValueError(f"no recipe found for {src.name}: fix_image redraws pictures this tool made (an "
+                             "approved image with its .json, or a pick of this session). For other pictures use "
+                             "find_marks + edit_image.")
+        pj = meta.get("project")
+        pname = project or (pj.get("name") if isinstance(pj, dict) else pj) or "scratch"
+        _open_for_request(pname)
+        st = {"source": str(src), "project": pname, "instructions": instructions, "marks": mk["marks"],
+              "entries": [e.get("name") or e.get("slug") for e in meta.get("entries") or []],
+              "scene": str(meta.get("prompt", "")).split(" Exact pose:")[0].strip(), "round": 0,
+              "seed0": int(meta.get("seed") or 0), "width": int(meta.get("width") or 0),
+              "height": int(meta.get("height") or 0)}
+        orig = PILImage.open(src).convert("RGB")
+        W, H = orig.size
+        # the mannequin behind it, its parts pass and depth, at the original camera
+        pose_png = _recipe_pose(meta)
+        pinfo = _load(pose_png.with_suffix(".json"), {}) if pose_png else (meta.get("pose_recipe") or {})
+        body = np.zeros((H, W), bool)
+        lab = names = None
+        tl = 0.3 * H
+        if pinfo.get("spec"):
+            cam = pinfo.get("camera_settings") or {}
+            job_cam = {k: cam.get(k, d_) for k, d_ in (("azimuth", 35), ("elevation", 5), ("distance", 4.0),
+                                                     ("ortho", False), ("margin", 0.06))}
+            st.update(spec=pinfo["spec"], cam=job_cam, figure=pinfo.get("figure") or {"heads": 7, "build": 1.0,
+                                                                                   "shoulders": 1.0, "hips": 1.0})
+            name = f"fix-{uuid.uuid4().hex[:6]}"
+            if not _blender_path():
+                await _ensure_docker(notes)
+            await asyncio.to_thread(_render_jobs, [{
+                "name": f"{name}-old", "width": W, "height": H, "samples": 24, "color_sides": False,
+                "outputs": ["parts", "depth"], "detail": [], "show": [], "figure": st["figure"],
+                "pose": pinfo["spec"], "camera": job_cam}], POSES)
+            oinfo = _load(POSES / f"{name}-old.json", {})
+            lab, names = _label_parts(POSES / f"{name}-old-parts.png", oinfo)
+            body = lab >= 0
+            J = oinfo["joints_px"]
+            tl = float(np.linalg.norm(np.array(J["neck"]) - np.array(J["root"])))
+            st["old_parts"] = str(POSES / f"{name}-old-parts.png")
+            st["old_info"] = str(POSES / f"{name}-old.json")
+            st["depth_old"] = str(POSES / f"{name}-old-depth.png")
+            st["pose_name"] = name
+            # each limb in words + where its hand or foot is, so notes like "the kicking leg" map to a limb
+            ends = {"left_arm": "left_wrist", "right_arm": "right_wrist", "left_leg": "left_ankle",
+                    "right_leg": "right_ankle"}
+            limb_lines = []
+            for limb, jn in ends.items():
+                x_, y_ = J[jn]
+                where = (("top" if y_ < H / 3 else "bottom" if y_ > 2 * H / 3 else "middle") + "-"
+                         + ("left" if x_ < W / 3 else "right" if x_ > 2 * W / 3 else "centre"))
+                word = _describe_pose({limb: pinfo["spec"].get(limb) or {}}, job_cam).replace("Exact pose: ", "")
+                word = word.split(";")[0]
+                end = "hand" if "arm" in limb else "foot"
+                limb_lines.append(f"{limb}: {word}; its {end} is at the {where} of the picture")
+            st["limb_lines"] = limb_lines
+        else:
+            notes.append("no mannequin recipe for this picture: the fix is drawn without a pose guide")
+        # what each mark covers
+        mark_lines = []
+        region = np.zeros((H, W), bool)
+        if mk["mask"] is not None:
+            for m in mk["marks"]:
+                mm = mk["comp"] == m["label"]
+                region |= mm
+                under = []
+                if lab is not None:
+                    ids, cnt = np.unique(lab[mm], return_counts=True)
+                    tot = max(1, int(mm.sum()))
+                    for i_, c_ in zip(ids, cnt):
+                        if i_ >= 0 and c_ / tot >= 0.08:
+                            under.append(names[i_])
+                            region |= lab == i_   # redraw whole body parts, not a patch
+                    extra = _grow_into_extras(np.asarray(orig), body, mm, tl)
+                    if extra.any():
+                        region |= extra
+                x0, y0, x1, y1 = m["box"]
+                where = ("upper " if (y0 + y1) / 2 < H / 3 else "lower " if (y0 + y1) / 2 > 2 * H / 3 else "") + \
+                        ("left" if (x0 + x1) / 2 < W / 3 else "right" if (x0 + x1) / 2 > 2 * W / 3 else "middle")
+                mark_lines.append(f"mark {m['id']} ({where}) covers: "
+                                  + (", ".join(under) if under else "nothing of the body (outside the figure)"))
+        st["mark_lines"] = mark_lines
+        st["region_base"] = region
+        st["tl"] = tl
+    # the local model: notes -> scene prompt + pose changes
+    url = await _llm_acquire(notes)
+    fl = await _acquire_pipeline_lock()
+    try:
+        ask = (f"Old scene prompt: {st['scene']}\nCorrection notes: {st['instructions']}\n"
+               + ("Further notes after the last attempt: " + feedback + "\n" if feedback.strip() else "")
+               + ("Marks on the picture:\n" + "\n".join(st.get("mark_lines") or []) + "\n"
+                  if st.get("mark_lines") else "No marks: use the notes to know where.\n")
+               + ("The character's limbs now (named from the character's own side):\n"
+                  + "\n".join(st.get("limb_lines") or []) + "\n" if st.get("limb_lines") else "")
+               + "Pick the limb a note means from these descriptions (e.g. the kicking leg is the straight one "
+                 "whose foot is high).")
+        fixp = await _llm_json(url, FIX_SYSTEM, ask, FIX_SCHEMA, 900)
+        scene = _sword_consistent(fixp.get("scene_prompt") or st["scene"], {})
+        H, W = (st.get("height") or 1152), (st.get("width") or 896)
+        orig = PILImage.open(st["source"]).convert("RGB")
+        W, H = orig.size
+        region = st["region_base"] if isinstance(st.get("region_base"), np.ndarray) else np.zeros((H, W), bool)
+        if not isinstance(st.get("region_base"), np.ndarray) and st.get("region_file"):
+            region = np.asarray(PILImage.open(st["region_file"]).convert("L")) > 127
+        pose_png, pose_text = None, ""
+        if not LLM_CPU:
+            await asyncio.to_thread(_llama_pause_sync)
+        if st.get("spec"):
+            # always from the original mannequin: the notes (and any feedback) describe the whole change
+            new_spec, applied = _apply_pose_changes(st["spec"], fixp.get("pose_changes"))
+            if applied:
+                notes.append("mannequin changed: " + "; ".join(applied))
+            name = f"{st['pose_name']}-r{st['round'] + 1}"
+            await asyncio.to_thread(_render_jobs, [{
+                "name": name, "width": W, "height": H, "samples": 24, "color_sides": False,
+                "outputs": ["mannequin", "parts", "depth"], "detail": [], "show": [], "figure": st["figure"],
+                "pose": new_spec, "camera": st["cam"]}], POSES)
+            await asyncio.to_thread(_flatten_white, POSES / f"{name}.png")
+            ninfo = _load(POSES / f"{name}.json", {})
+            ninfo.update(spec=new_spec, figure=st["figure"], camera_settings=st["cam"])
+            _save(POSES / f"{name}.json", ninfo)
+            pose_png = POSES / f"{name}.png"
+            pose_text = _describe_pose(new_spec, st["cam"])
+            if applied:   # a moved limb: redraw where it was and where it goes
+                lo, no_ = _label_parts(Path(st["old_parts"]), _load(Path(st["old_info"]), {}))
+                ln, nn = _label_parts(POSES / f"{name}-parts.png", ninfo)
+                limbs = {a.split(":")[0] for a in applied}
+                for limb in limbs:
+                    parts = [p for p, l_ in LIMB_FOR_PART.items() if l_ == limb] or (["head", "neck"]
+                                                                                    if limb == "head" else [])
+                    region |= np.isin(lo, [no_.index(p) for p in parts if p in no_])
+                    region |= np.isin(ln, [nn.index(p) for p in parts if p in nn])
+            st["spec_new"] = new_spec
+        if not region.any():
+            raise ValueError("nothing to redraw: mark the problem on the picture (any colour), or ask for a pose "
+                             "change in the instructions")
+        k = int(0.15 * st["tl"]) * 2 + 1
+        reg = cv2.dilate(region.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
+        from PIL import ImageFilter
+        smap = PILImage.fromarray(np.maximum(reg.astype(np.uint8) * 255, 77).astype(np.uint8)).filter(
+            ImageFilter.GaussianBlur(10))
+        FIXES_DIR.mkdir(parents=True, exist_ok=True)
+        rid = f"{dt.datetime.now():%m%d-%H%M%S}"
+        while rid in S["requests"] or (CAND / rid).exists():
+            rid += "x"
+        mpath = FIXES_DIR / f"{rid}-region.png"
+        smap.convert("RGB").save(mpath)
+        st["region_file"] = str(FIXES_DIR / f"{rid}-region-base.png")
+        PILImage.fromarray(region.astype(np.uint8) * 255).save(st["region_file"])
+        # render: the original as the starting picture, the fix region from scratch with the depth guide
+        full = (scene + " " + pose_text).strip()
+        plan = _plan(full, st["entries"], True, "style", True, str(pose_png) if pose_png else "", True,
+                     "depth" if pose_png and _speed() == "full" else "guide")
+        lora = MODEL.get("depth_lora") if pose_png and _speed() == "full" else None
+        n = max(1, min(MAX_CANDIDATES, candidates or LOCAL_CANDIDATES))
+        rdir = CAND / rid
+        rdir.mkdir(parents=True)
+        cands = []
+        await _backend_ready()
+        async with httpx.AsyncClient(timeout=900) as c:
+            img = await upload_ref(c, Path(st["source"]))
+            mname = await upload_ref(c, mpath)
+            refs = [await upload_ref(c, r["path"]) for r in plan["refs"]]
+            for i in range(1, n + 1):
+                sd = random.randrange(2**31)
+                png = await run_workflow(c, build_edit_workflow(plan["text"], img, mname, refs, W, H, sd, 4, 1.0,
+                                                                no_context=True, lora=lora))
+                _write_bytes(rdir / f"cand_{i}.png", png)
+                cands.append({"number": i, "file": f"cand_{i}.png", "seed": sd})
+        # checks: the pose, the rest unchanged, the fix area really changed
+        rs = cv2.resize(reg.astype(np.uint8), (448, 576)) > 0
+        for cd in cands:
+            out = PILImage.open(rdir / cd["file"]).convert("RGB")
+            sm = _ssim_map(orig, out)
+            cd["outside_same"] = round(float(sm[~rs].mean()), 3) if (~rs).any() else None
+            cd["inside_changed"] = round(1 - float(sm[rs].mean()), 3) if rs.any() else None
+            if pose_png:
+                f = await asyncio.to_thread(_pose_fidelity, pose_png, rdir / cd["file"])
+                if f:
+                    cd["pose_check"] = f
+        st["round"] += 1
+        meta = {"request_id": rid, "created": now_iso(), "project": plan["project"], "prompt": full,
+                "full_prompt": plan["text"], "entries": plan["entries"], "checklist": plan["checklist"],
+                "width": W, "height": H, "steps": 4, "model": MODEL, "speed": _speed(), "fix_of": st["source"],
+                "fix_notes": st["instructions"], "region": str(mpath),
+                "pose_recipe": ({"path": str(pose_png), "spec": st.get("spec_new"), "camera_settings": st.get("cam"),
+                                 "figure": st.get("figure")} if pose_png else None),
+                "references": [{"source": r["source"]} for r in plan["refs"]], "candidates": cands, "picked": None}
+        _save(rdir / "request.json", meta)
+        S["requests"][rid] = meta
+        S["last_request"] = rid
+        ys, xs = np.nonzero(reg)
+        box = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+        sheet = await asyncio.to_thread(_fix_sheet, rid, Path(st["source"]), cands, box, st["round"])
+        keep = {k_: v for k_, v in st.items() if k_ != "region_base"}
+        S.setdefault("fix_plans", {})[rid] = keep
+        _save_session()
+    finally:
+        fl.release()
+        try:
+            for p in _llama_procs():
+                if p["ours"]:
+                    _kill(p["pid"])
+            LLM_OWN["proc"] = None
+            await asyncio.to_thread(_llama_restore_sync)
+        except Exception as e:  # noqa: BLE001
+            log("fix_image cleanup failed:", e)
+    lines = []
+    for cd in cands:
+        bits = [f"rest unchanged {cd['outside_same']}" if cd.get("outside_same") is not None else "",
+                f"fix area changed {cd['inside_changed']}" if cd.get("inside_changed") is not None else "",
+                (cd.get("pose_check") or {}).get("text", "")]
+        lines.append(f"{cd['number']}: " + ", ".join(b for b in bits if b))
+    return (f"project: {_mode_text()}\nrequest: {rid}\nfix of: {st['source']}\nsheet (PARTIAL): {sheet}\n"
+            + (f"marks: {'; '.join(st.get('mark_lines') or [])}\n" if st.get("mark_lines") else "")
+            + f"prompt used: {full}\n" + (f"notes: {'; '.join(notes)}\n" if notes else "")
+            + "candidates: " + " | ".join(lines) + f"\ntime: {time.monotonic() - t_all:.0f} s\n"
+            "Open the sheet and tell the user it is PARTIAL ('before' = the original). Judge each candidate: is "
+            "every noted problem fixed, is the rest the same picture, no new mistakes. Then pick_candidate"
+            "(request_id, number) + finalize_image(request_id) for the FINAL image, or fix_image(retry_of="
+            f"'{rid}', feedback='<what is still wrong>').")
 
 
 # ---------------------------------------------------------------- startup

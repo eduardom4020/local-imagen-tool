@@ -196,6 +196,26 @@ Anchor points (mannequin joints in render pixels, mapped into the scene):
   `paused_llama`) and restarted afterwards, also by `stop_backend`. Servers started by the plugin carry
   `--alias local-imagen-judge` and are only stopped, never restored.
 
+**`fix_image` (corrected regeneration, local modes)**
+- `_find_marks_any`: the original is found with `_locate_sources` (SIFT, also in screenshots) among this session's
+  picks and candidates and the project's outputs; the marked image is warped onto it and the marks are the big,
+  coloured differences (any colour). Closed loops are filled.
+- `_recipe_of` / `_recipe_pose`: the request (session) or the approved image's .json; the mannequin from
+  `pose_recipe` (saved by `generate_image` since v1.9.0) or the pose named in its references.
+- The original mannequin is re-rendered at the same camera with parts + depth. Under each mark, body parts with 8%
+  or more of the mark's pixels are added whole; `_grow_into_extras` adds anything drawn outside the mannequin's
+  silhouette that touches the mark (one test: a mark on an extra boot grew to the whole extra leg; without it 3/6
+  results left a stump or turned it into a fist).
+- The local LLM (FIX_SYSTEM) gets the old scene prompt, the notes, what each mark covers and each limb's shape and
+  where its hand/foot is (without that it raised the wrong leg), and returns the new scene prompt and pose changes
+  from a small vocabulary (`_apply_pose_changes`, always applied to the original spec, also on retries).
+- Region: marks + parts + extras + a moved limb's old and new parts, dilated 0.15 torso; strength map 1.0 inside,
+  0.3 outside (with 4 steps the outside strength makes no visible difference; SSIM outside stays ~0.996).
+- Render: `build_edit_workflow(no_context=True)` on the whole picture, the original as the start image, depth
+  LoRA with the (new) mannequin's depth map, the character reference. The original is never a reference image.
+- Checks per candidate: SSIM outside the region ("rest unchanged"), 1-SSIM inside ("fix area changed"), pose check.
+- `_fix_sheet`: 7 columns (before + 6) x 2 rows (whole, fixed area), about 1,500 tokens.
+
 **Pose check (`_pose_fidelity`, used by `generate_image` and `make_image`)**
 - DWPose whole-body ONNX (`<home>/models/dw-ll_ucoco_384.onnx`, downloaded on first use) run with
   `cv2.dnn` on a 288x384 crop around the mannequin's `figure_bbox_px` (padded 25%).
@@ -331,6 +351,9 @@ Anchor points (mannequin joints in render pixels, mapped into the scene):
    - tag or publish a GitHub release only if asked.
 
 ## 7. Status and open ideas
+
+- v1.9.0 (not committed): `fix_image` corrected regeneration; `generate_image` saves `pose_recipe` with every
+  request so pictures can be redrawn later.
 
 - v1.8.0: the pose check and pose gate, the "Local + Claude check" mode, the experimental local inspection, the
   sword-arm choice in the planner, and `--disable-dynamic-vram` in the compose file. With ComfyUI's dynamic VRAM
